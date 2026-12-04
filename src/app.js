@@ -56,18 +56,34 @@ app.set('trust proxy', 1);
 // return link (https://apigadidosti.asynk.in/kyc/digilocker/return) to open the app instead of
 // a browser. sha256_cert_fingerprints are the app's release signing certificates.
 app.get('/.well-known/assetlinks.json', (req, res) => {
-  res.json([{
-    relation: ['delegate_permission/common.handle_all_urls'],
-    target: {
-      namespace: 'android_app',
-      package_name: 'com.gadidost.play',
-      sha256_cert_fingerprints: [
-        '6A:EC:7D:2E:54:0E:67:78:C9:9B:D2:4B:C0:32:36:25:DF:DA:AB:71:47:FA:6D:89:4F:EF:EA:BA:94:6D:F9:BD',
-        '9F:C0:FF:E1:36:5E:F3:72:50:40:44:02:B4:35:60:80:EA:52:9A:B3:80:B1:7B:E7:FA:62:81:FD:21:5F:99:B8',
-        '9D:AA:B2:79:0E:E4:E8:19:AB:3A:90:01:39:1F:D4:F7:E6:1D:27:1F:39:ED:E5:62:73:04:63:E5:48:5E:EF:B8',
-      ],
+  res.json([
+    {
+      relation: ['delegate_permission/common.handle_all_urls'],
+      target: {
+        namespace: 'android_app',
+        package_name: 'com.gadidost.play',
+        sha256_cert_fingerprints: [
+          '6A:EC:7D:2E:54:0E:67:78:C9:9B:D2:4B:C0:32:36:25:DF:DA:AB:71:47:FA:6D:89:4F:EF:EA:BA:94:6D:F9:BD',
+          '9F:C0:FF:E1:36:5E:F3:72:50:40:44:02:B4:35:60:80:EA:52:9A:B3:80:B1:7B:E7:FA:62:81:FD:21:5F:99:B8',
+          '9D:AA:B2:79:0E:E4:E8:19:AB:3A:90:01:39:1F:D4:F7:E6:1D:27:1F:39:ED:E5:62:73:04:63:E5:48:5E:EF:B8',
+        ],
+      },
     },
-  }]);
+    // Second Android app, Gadidost Partner (drivers/brokers) — same DigiLocker KYC return link
+    // needs to open this app too. One more fingerprint to follow once the app exists in Play
+    // Console; append it to this same array, don't replace these two.
+    {
+      relation: ['delegate_permission/common.handle_all_urls'],
+      target: {
+        namespace: 'android_app',
+        package_name: 'com.gadidost.partner',
+        sha256_cert_fingerprints: [
+          'BA:A3:BE:08:29:3C:CB:AA:8D:B7:29:D6:5F:76:80:17:4F:15:8B:2B:C6:49:21:4A:4C:02:DB:B8:5D:20:CF:23',
+          '01:79:0D:9D:1C:66:13:67:0A:6B:54:02:B2:AE:BE:D0:9F:0B:0A:D3:46:78:5F:0C:B5:47:33:0B:16:BC:A9:96',
+        ],
+      },
+    },
+  ]);
 });
 
 // ─── Security ────────────────────────────────────────────────────────────────
