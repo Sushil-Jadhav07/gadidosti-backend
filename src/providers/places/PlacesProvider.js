@@ -5,10 +5,12 @@
  *
  * @typedef {Object} PlaceSearchParams
  * @property {string} query      - fixed server-side search text (see constants/mechanicCategories.js)
- * @property {number} latitude   - search centre
- * @property {number} longitude  - search centre
- * @property {number} radiusKm   - search radius around the centre
+ * @property {number} [latitude]  - search centre
+ * @property {number} [longitude] - search centre
+ * @property {number} [radiusKm]  - search radius around the centre. Centre and radius go
+ *   together: without all three the search is not limited to an area (a city-name query).
  * @property {number} [maxResults]
+ * @property {string[]} [fields]  - place fields to request; the mechanic set when omitted
  */
 class PlacesProvider {
   /**

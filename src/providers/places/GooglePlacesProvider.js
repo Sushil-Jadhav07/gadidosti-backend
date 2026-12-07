@@ -56,14 +56,48 @@ const buildBoundingRectangle = ({ latitude, longitude, radiusKm }) => {
   };
 };
 
-const buildRequestBody = ({ query, latitude, longitude, radiusKm, maxResults }) => ({
-  textQuery: query,
-  pageSize: Math.min(Math.max(parseInt(maxResults, 10) || MAX_PAGE_SIZE, 1), MAX_PAGE_SIZE),
-  rankPreference: 'DISTANCE',
-  regionCode: 'IN',
-  languageCode: 'en',
-  locationRestriction: { rectangle: buildBoundingRectangle({ latitude, longitude, radiusKm }) },
-});
+const isNumber = (value) => typeof value === 'number' && Number.isFinite(value);
+
+// Two shapes, decided by whether a search area was supplied:
+//   - latitude + longitude + radiusKm -> restricted to the enclosing rectangle, nearest first
+//     (mechanic search, and logistics search by GPS).
+//   - no area -> an unrestricted text query in Google's own relevance order (logistics search
+//     by city name, where the place is named inside the query text itself).
+const buildRequestBody = ({ query, latitude, longitude, radiusKm, maxResults }) => {
+  const hasArea = isNumber(latitude) && isNumber(longitude) && isNumber(radiusKm);
+  const body = {
+    textQuery: query,
+    pageSize: Math.min(Math.max(parseInt(maxResults, 10) || MAX_PAGE_SIZE, 1), MAX_PAGE_SIZE),
+    rankPreference: hasArea ? 'DISTANCE' : 'RELEVANCE',
+    regionCode: 'IN',
+    languageCode: 'en',
+  };
+  if (hasArea) body.locationRestriction = { rectangle: buildBoundingRectangle({ latitude, longitude, radiusKm }) };
+  return body;
+};
+
+// A caller may ask for its own set of place fields (bare names, e.g. 'websiteUri'); without
+// one the mechanic FIELD_MASK above is used. Names are checked so a typo or a wildcard can
+// never reach Google — '*' would bill every search at the most expensive tier.
+const buildFieldMask = (fields) => {
+  if (fields === undefined || fields === null) return FIELD_MASK;
+  if (!Array.isArray(fields) || !fields.length || !fields.every((f) => typeof f === 'string' && /^[A-Za-z]+$/.test(f))) {
+    throw new Error('Places search: invalid field list');
+  }
+  return fields.map((f) => `places.${f}`).join(',');
+};
+
+// Google's error body is never logged or passed on — it can echo request details. Only its
+// machine-readable status code (e.g. PERMISSION_DENIED, RESOURCE_EXHAUSTED) is kept, and
+// only when it looks like one.
+const readErrorCode = async (res) => {
+  try {
+    const code = (await res.json())?.error?.status;
+    return typeof code === 'string' && /^[A-Z_]{3,40}$/.test(code) ? code : null;
+  } catch {
+    return null;
+  }
+};
 
 const unavailable = (reason) => new Error(`Places search unavailable: ${reason}`);
 
@@ -76,8 +110,9 @@ class GooglePlacesProvider extends PlacesProvider {
 
   // One request, first page only — no pageToken follow-ups, no retries, no Place Details.
   // Each of those would be another billed call.
-  async searchByText({ query, latitude, longitude, radiusKm, maxResults }) {
+  async searchByText({ query, latitude, longitude, radiusKm, maxResults, fields }) {
     if (!this.apiKey) throw unavailable('GOOGLE_PLACES_API_KEY is not configured');
+    const fieldMask = buildFieldMask(fields);
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -88,12 +123,13 @@ class GooglePlacesProvider extends PlacesProvider {
         headers: {
           'Content-Type': 'application/json',
           'X-Goog-Api-Key': this.apiKey,
-          'X-Goog-FieldMask': FIELD_MASK,
+          'X-Goog-FieldMask': fieldMask,
         },
         body: JSON.stringify(buildRequestBody({ query, latitude, longitude, radiusKm, maxResults })),
         signal: controller.signal,
       });
     } catch (err) {
+      // A local network/timeout error (nothing was received from Google), so its message is safe to log.
       const reason = err?.name === 'AbortError' ? `timed out after ${this.timeoutMs}ms` : (err?.message || 'network error');
       logger.error(`Places Text Search request failed: ${reason}`);
       throw unavailable(reason);
@@ -101,20 +137,18 @@ class GooglePlacesProvider extends PlacesProvider {
       clearTimeout(timeout);
     }
 
-    // Success is judged by HTTP status. The error body's shape isn't relied on — it's only
-    // logged (truncated) to help diagnose a bad key, a disabled API or an exhausted quota.
+    // Success is judged by HTTP status alone.
     if (!res.ok) {
-      let detail = '';
-      try { detail = String(await res.text()).slice(0, 300); } catch { /* body unreadable — status is enough */ }
-      logger.warn(`Places Text Search returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
+      const code = await readErrorCode(res);
+      logger.warn(`Places Text Search returned HTTP ${res.status}${code ? ` (${code})` : ''}`);
       throw unavailable(`HTTP ${res.status}`);
     }
 
     let data;
     try {
       data = await res.json();
-    } catch (err) {
-      logger.error(`Places Text Search returned an unreadable body: ${err.message}`);
+    } catch {
+      logger.error('Places Text Search returned a body that is not valid JSON');
       throw unavailable('unreadable response');
     }
 
@@ -129,3 +163,4 @@ module.exports.FIELD_MASK = FIELD_MASK;
 module.exports.REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
 module.exports.buildBoundingRectangle = buildBoundingRectangle;
 module.exports.buildRequestBody = buildRequestBody;
+module.exports.buildFieldMask = buildFieldMask;

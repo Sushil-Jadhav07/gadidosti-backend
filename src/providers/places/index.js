@@ -2,7 +2,8 @@ const FakePlacesProvider = require('./FakePlacesProvider');
 const GooglePlacesProvider = require('./GooglePlacesProvider');
 const logger = require('../../utils/logger');
 
-// PLACES_PROVIDER selects the place-search backend behind GET /api/mechanics/nearby:
+// PLACES_PROVIDER selects the place-search backend behind GET /api/mechanics/nearby and
+// GET /api/logistics/nearby:
 //
 //   unset / "disabled" / anything unrecognised -> null (feature off — the endpoint answers 503)
 //   "fake"                                     -> FakePlacesProvider (sample data, dev/test only)
@@ -28,7 +29,7 @@ const getPlacesProvider = () => {
     const apiKey = String(process.env.GOOGLE_PLACES_API_KEY || '').trim();
     if (apiKey) return new GooglePlacesProvider({ apiKey });
     if (!warnedMissingKey) {
-      logger.warn('PLACES_PROVIDER=google but GOOGLE_PLACES_API_KEY is not set — mechanic search is disabled');
+      logger.warn('PLACES_PROVIDER=google but GOOGLE_PLACES_API_KEY is not set — place search is disabled');
       warnedMissingKey = true;
     }
     return null;
