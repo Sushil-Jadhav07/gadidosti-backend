@@ -39,6 +39,7 @@ const payoutRoutes = require('./routes/payout.routes');
 const postpaidBillRoutes = require('./routes/postpaidBill.routes');
 const billingPartyRoutes = require('./routes/billingParty.routes');
 const contactRoutes = require('./routes/contact.routes');
+const mechanicRoutes = require('./routes/mechanic.routes');
 const errorHandler  = require('./middleware/errorHandler.middleware');
 const logger        = require('./utils/logger');
 const allowedOrigins = require('./config/corsOrigins');
@@ -219,6 +220,7 @@ app.use('/api', payoutRoutes);
 app.use('/api', postpaidBillRoutes);
 app.use('/api', billingPartyRoutes);
 app.use('/api', contactRoutes);
+app.use('/api', mechanicRoutes);
 
 // 404 handler
 app.use((req, res) => {
