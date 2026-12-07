@@ -1781,6 +1781,35 @@ const runMigrations = async (client) => {
       CREATE INDEX IF NOT EXISTS idx_gps_owner_devices_owner ON gps_owner_devices(gps_owner_id);
     `);
 
+    // ── CONTACT ENQUIRIES (landing page contact form) ──
+    // The landing page (gadidost_landing_page) contact form used to only save to the visitor's
+    // own browser localStorage — nobody at GadiDost ever actually saw a submission. This is the
+    // real backend for it: public, unauthenticated submit; admin/staff review in the new
+    // "Enquiry" admin page (see contact.controller.js for the open/contacted/closed workflow,
+    // same shape as monthly_hiring_enquiries' status).
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS contact_enquiries (
+        id             UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        full_name      TEXT NOT NULL,
+        email          TEXT NOT NULL,
+        phone          TEXT NOT NULL,
+        company_name   TEXT,
+        enquiry_type   TEXT NOT NULL,
+        message        TEXT NOT NULL,
+        status         TEXT NOT NULL DEFAULT 'open',
+        created_at     TIMESTAMPTZ DEFAULT NOW(),
+        updated_at     TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_contact_enquiries_status ON contact_enquiries(status);
+      CREATE INDEX IF NOT EXISTS idx_contact_enquiries_created_at ON contact_enquiries(created_at);
+    `);
+    await client.query(`
+      DO $$ BEGIN
+          ALTER TABLE contact_enquiries ADD CONSTRAINT contact_enquiries_status_chk
+            CHECK (status IN ('open', 'contacted', 'closed'));
+      EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+    `);
+
     console.log('✅ Migrations complete!');
   } catch (err) {
     console.error('❌ Migration failed:', err.message);
