@@ -130,6 +130,10 @@ const projectBooking = (row, timeline, role) => {
     slaOverageHours: row.trip_sla_overage_hours != null ? Number(row.trip_sla_overage_hours) : 0,
     slaOverageCharge: row.trip_sla_overage_charge != null ? Number(row.trip_sla_overage_charge) : 0,
     isExpress: row.is_express || false,
+    // Driver-toggled overlay, independent of `status` above — see trip.controller.js's
+    // toggleMaintenance. Shown as an additional banner/badge, never in place of the real status.
+    underMaintenance: row.trip_under_maintenance || false,
+    maintenanceSince: row.trip_maintenance_since || null,
     // Estimated delivery DATE — purely informational, distinct from expectedDeliveryHours/
     // slaOverage* above (the hour-precision SLA used for delay-charge billing). Sourced from
     // the pricing_breakdown JSONB snapshot taken at booking creation (see createBooking), so it
@@ -316,6 +320,10 @@ const buildTrackingPayload = async (booking, { includePrivate }) => {
       lastLocationAt: location ? location.last_location_at : null,
       isTerminal,
       deliveredAt: trip?.delivered_at || null,
+      // Driver-toggled overlay, independent of `status` above — see trip.controller.js's
+      // toggleMaintenance. Shown as an additional banner, never in place of the real status.
+      underMaintenance: trip?.under_maintenance || false,
+      maintenanceSince: trip?.maintenance_since || null,
       distanceRemainingKm: distanceRemainingKm != null ? Math.round(distanceRemainingKm * 100) / 100 : null,
       etaMinutes,
       // Client-only — never sent to driver/broker/admin (same gating as projectBooking's

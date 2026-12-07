@@ -56,7 +56,9 @@ const SELECT_WITH_JOINS = `
          trip.halting_charge AS trip_halting_charge,
          trip.expected_delivery_hours AS trip_expected_delivery_hours,
          trip.sla_overage_hours AS trip_sla_overage_hours,
-         trip.sla_overage_charge AS trip_sla_overage_charge
+         trip.sla_overage_charge AS trip_sla_overage_charge,
+         trip.under_maintenance AS trip_under_maintenance,
+         trip.maintenance_since AS trip_maintenance_since
   FROM bookings b
   LEFT JOIN users broker ON broker.id = b.broker_id
   LEFT JOIN users client ON client.id = b.client_id

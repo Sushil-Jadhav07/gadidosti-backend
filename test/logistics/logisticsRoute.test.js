@@ -82,7 +82,11 @@ describe('route registration', () => {
   });
 });
 
-describe('authentication and driver authorization', () => {
+// broker was added so the broker side of gadidosti-broker-driver could call this same
+// endpoint for its own "Goods Transport / Logistics Discovery" page.
+const ALLOWED_ROLES = ['driver', 'broker'];
+
+describe('authentication and role authorization', () => {
   const roleCheck = () => nearbyRoute().stack[1].handle;
 
   test('an unauthenticated request is rejected with 401 before anything else runs', async () => {
@@ -98,22 +102,24 @@ describe('authentication and driver authorization', () => {
     assert.equal(res.statusCode, 401);
   });
 
-  test('lets a driver through', async () => {
-    const { passed } = await run(roleCheck(), mockReq({ id: 'u-driver', role: 'driver' }));
-    assert.equal(passed, true);
-  });
-
-  test('rejects every other role with 403 — including GadiDost brokers', async () => {
-    for (const role of ALL_ROLES.filter((r) => r !== 'driver')) {
-      const { passed, res } = await run(roleCheck(), mockReq({ id: `u-${role}`, role }));
-      assert.equal(passed, false, `${role} must not be allowed`);
-      assert.equal(res.statusCode, 403, `${role} should get 403`);
-      assert.deepEqual(res.body, { success: false, message: 'Access denied. Required role: driver' });
+  test('lets a driver or broker through', async () => {
+    for (const role of ALLOWED_ROLES) {
+      const { passed } = await run(roleCheck(), mockReq({ id: `u-${role}`, role }));
+      assert.equal(passed, true, `${role} must be allowed`);
     }
   });
 
-  test('behaves the same as authorize("driver")', async () => {
-    const reference = authorize('driver');
+  test('rejects every other role with 403', async () => {
+    for (const role of ALL_ROLES.filter((r) => !ALLOWED_ROLES.includes(r))) {
+      const { passed, res } = await run(roleCheck(), mockReq({ id: `u-${role}`, role }));
+      assert.equal(passed, false, `${role} must not be allowed`);
+      assert.equal(res.statusCode, 403, `${role} should get 403`);
+      assert.deepEqual(res.body, { success: false, message: 'Access denied. Required role: driver or broker' });
+    }
+  });
+
+  test('behaves the same as authorize("driver", "broker")', async () => {
+    const reference = authorize('driver', 'broker');
     for (const role of ALL_ROLES) {
       const wired = await run(roleCheck(), mockReq({ id: 'x', role }));
       const expected = await run(reference, mockReq({ id: 'x', role }));

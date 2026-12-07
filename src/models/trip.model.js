@@ -374,6 +374,18 @@ class TripModel {
     return result.rows[0] || null;
   }
 
+  // Toggling off clears maintenance_since too — there's nothing to "restore", the real status
+  // column was never touched by this flag in the first place (see trip.controller.js's
+  // toggleMaintenance).
+  static async setMaintenance(id, underMaintenance) {
+    const result = await pool.query(
+      `UPDATE trips SET under_maintenance = $1, maintenance_since = CASE WHEN $1 THEN NOW() ELSE NULL END, updated_at = NOW()
+       WHERE id = $2 RETURNING id, under_maintenance, maintenance_since`,
+      [underMaintenance, id]
+    );
+    return result.rows[0] || null;
+  }
+
   static async addTimelineStep(tripId, { step, done = true, occurredAt, position }) {
     const result = await pool.query(
       `INSERT INTO trip_timeline (trip_id, step, done, occurred_at, position)

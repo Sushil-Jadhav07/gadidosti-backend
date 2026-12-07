@@ -12,7 +12,7 @@ const { nearbyLogisticsValidation } = require('../validations/logistics.validati
  * /api/logistics/nearby:
  *   get:
  *     tags: [Logistics]
- *     summary: Find goods transport brokers and logistics companies (driver only)
+ *     summary: Find goods transport brokers and logistics companies (driver, broker)
  *     description: >
  *       Live search of Google Maps listings, either by city name (`city`) or around coordinates
  *       (`latitude` + `longitude`, optional `radius_km`). Exactly one mode must be used; mixing
@@ -127,7 +127,7 @@ const { nearbyLogisticsValidation } = require('../validations/logistics.validati
 router.get(
   '/logistics/nearby',
   authenticate,
-  authorize('driver'),
+  authorize('driver', 'broker'),
   logisticsSearchRateLimit,
   nearbyLogisticsValidation,
   validate,

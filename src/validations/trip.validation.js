@@ -33,7 +33,11 @@ const collectPaymentValidation = [
   body('mode').isIn(['upi', 'cash']).withMessage('mode must be either "upi" or "cash"'),
 ];
 
+const toggleMaintenanceValidation = [
+  body('under_maintenance').isBoolean().withMessage('under_maintenance must be true or false'),
+];
+
 module.exports = {
   updateTripStatusValidation, updateTripLocationValidation, reportIssueValidation, resolveIncidentValidation,
-  updateMechanicRequestValidation, collectPaymentValidation, rejectPodValidation,
+  updateMechanicRequestValidation, collectPaymentValidation, rejectPodValidation, toggleMaintenanceValidation,
 };

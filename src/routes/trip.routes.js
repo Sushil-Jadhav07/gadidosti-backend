@@ -3,6 +3,7 @@ const router = express.Router();
 
 const {
   listTrips, getActiveTrip, getUpcomingTrip, getDriverDashboardSummary, getTrip, getTripByBooking, updateTripStatus, completeTripStop, declineTrip, updateTripLocation,
+  toggleMaintenance,
   reportIssue, listIncidents, resolveIncident, updateMechanicRequest, uploadPod, verifyPod, rejectPod, collectPayment, getPodFile,
   createPaymentQrCode, getPaymentQrStatus, getPaymentQrImage,
 } = require('../controllers/trip.controller');
@@ -13,7 +14,7 @@ const upload = require('../middleware/upload.middleware');
 const { podUpload } = require('../middleware/upload.middleware');
 const {
   updateTripStatusValidation, updateTripLocationValidation, reportIssueValidation, resolveIncidentValidation,
-  updateMechanicRequestValidation, collectPaymentValidation, rejectPodValidation,
+  updateMechanicRequestValidation, collectPaymentValidation, rejectPodValidation, toggleMaintenanceValidation,
 } = require('../validations/trip.validation');
 const TripPodPhotoModel = require('../models/tripPodPhoto.model');
 
@@ -291,6 +292,34 @@ router.post('/trips/:id/decline', authenticate, authorize('driver'), declineTrip
  *             schema: { $ref: '#/components/schemas/SuccessResponse' }
  */
 router.patch('/trips/:id/location', authenticate, authorize('driver'), updateTripLocationValidation, validate, updateTripLocation);
+
+/**
+ * @swagger
+ * /api/trips/{id}/maintenance:
+ *   patch:
+ *     tags: [Trips]
+ *     summary: Toggle a trip's "under maintenance" overlay flag (driver only)
+ *     description: >
+ *       Separate from the trip's real status — never advances or changes it. Turning it on
+ *       notifies the client and every admin; turning it off just clears the flag (no "previous
+ *       status" to restore, since the real status was never touched).
+ *     security: [{ bearerAuth: [] }]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [under_maintenance]
+ *             properties:
+ *               under_maintenance: { type: boolean }
+ *     responses:
+ *       200: { description: Flag updated }
+ *       403: { description: Not this trip's driver }
+ *       404: { description: Trip not found }
+ *       409: { description: Trip is not in an active state }
+ */
+router.patch('/trips/:id/maintenance', authenticate, authorize('driver'), toggleMaintenanceValidation, validate, toggleMaintenance);
 
 /**
  * @swagger

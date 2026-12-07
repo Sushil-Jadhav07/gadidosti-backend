@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 
 const { listNearbyMechanics } = require('../controllers/mechanic.controller');
-const { authenticate, authorize } = require('../middleware/auth.middleware');
+const { authenticate, authorize, requireAdminPage } = require('../middleware/auth.middleware');
 const validate = require('../middleware/validate.middleware');
 const mechanicSearchRateLimit = require('../middleware/mechanicSearchRateLimit.middleware');
 const { nearbyMechanicsValidation } = require('../validations/mechanic.validation');
@@ -12,15 +12,17 @@ const { nearbyMechanicsValidation } = require('../validations/mechanic.validatio
  * /api/mechanics/nearby:
  *   get:
  *     tags: [Mechanics]
- *     summary: Find repair workshops near a location (driver only)
+ *     summary: Find repair workshops near a location (driver, admin, staff)
  *     description: >
  *       Live search of Google Maps for vehicle repair businesses around the supplied coordinates,
  *       nearest first. Does not require an active trip, creates no record and is unrelated to the
  *       breakdown incident / mechanic dispatch flow under /api/trips. Results are not verified by
  *       GadiDost (every item has specializationVerified=false) and many have no phone number
  *       (phoneAvailable=false) — missing values are returned as null, never filled in. At most 20
- *       results, no pagination. Limited to 10 requests per minute per driver. Results must be
- *       shown with "Google Maps" attribution.
+ *       results, no pagination. Limited to 10 requests per minute per caller. Results must be
+ *       shown with "Google Maps" attribution. admin/staff use this from the admin dashboard's
+ *       Mechanics page (staff needs the 'mechanics' page permission); the rate limit and every
+ *       other behaviour is identical to the driver app's use of this same endpoint.
  *     security: [{ bearerAuth: [] }]
  *     parameters:
  *       - in: query
@@ -115,7 +117,8 @@ const { nearbyMechanicsValidation } = require('../validations/mechanic.validatio
 router.get(
   '/mechanics/nearby',
   authenticate,
-  authorize('driver'),
+  authorize('driver', 'admin', 'staff'),
+  requireAdminPage('mechanics'),
   mechanicSearchRateLimit,
   nearbyMechanicsValidation,
   validate,

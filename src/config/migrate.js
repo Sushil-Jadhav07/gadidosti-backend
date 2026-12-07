@@ -1810,6 +1810,18 @@ const runMigrations = async (client) => {
       EXCEPTION WHEN duplicate_object THEN NULL; END $$;
     `);
 
+    // ── TRIP "UNDER MAINTENANCE" OVERLAY FLAG ──
+    // A driver-toggleable flag on an active trip — deliberately NOT a new value in the trips
+    // status flow (confirmed/en_route_pickup/picked_up/in_transit stay exactly as they are).
+    // Turning it on notifies the client + every admin; turning it back off just clears the
+    // flag, so the trip's real status (never touched by this) is what shows again — there is no
+    // "previous status" to restore because nothing about it ever changed. See
+    // trip.controller.js's toggleMaintenance.
+    await client.query(`
+      ALTER TABLE trips ADD COLUMN IF NOT EXISTS under_maintenance BOOLEAN NOT NULL DEFAULT false;
+      ALTER TABLE trips ADD COLUMN IF NOT EXISTS maintenance_since TIMESTAMPTZ;
+    `);
+
     console.log('✅ Migrations complete!');
   } catch (err) {
     console.error('❌ Migration failed:', err.message);

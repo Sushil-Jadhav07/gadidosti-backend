@@ -206,6 +206,10 @@ const projectTrip = async (row, timeline) => {
   // Pickup modal needs its own E-Way Bill input, or can skip straight to the pickup code.
   ewayBillNumber: row.eway_bill_number || null,
   status: row.status,
+  // Driver-toggled overlay, independent of `status` above — see toggleMaintenance. Apps show
+  // this as an additional banner/badge alongside the real status, never in place of it.
+  underMaintenance: row.under_maintenance || false,
+  maintenanceSince: row.maintenance_since || null,
   broker: row.broker_name || null,
   brokerPhone: row.broker_phone || null,
   driverId: row.driver_id,
@@ -909,6 +913,76 @@ const updateTripLocation = async (req, res, next) => {
   }
 };
 
+// ─── PATCH /api/trips/:id/maintenance ─────────────────────────────────────────
+// A driver-toggleable overlay flag, separate from the trip's real status (confirmed /
+// en_route_pickup / picked_up / in_transit) — switching it on never advances/changes status,
+// so switching it back off needs no "previous status" to restore: the real status was never
+// touched, it just stops being hidden behind the maintenance banner. Notifies the client and
+// every admin on the way IN; only the client on the way out (admins don't need a second alert
+// for "back to normal").
+const toggleMaintenance = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { under_maintenance } = req.body;
+
+    const trip = await TripModel.findById(id);
+    if (!trip) return errorResponse(res, 404, 'Trip not found');
+    if (trip.driver_id !== req.user.id) return errorResponse(res, 403, 'Not your trip');
+    if (!ACTIVE_TRIP_STATUSES.includes(trip.status)) return errorResponse(res, 409, 'Trip is not in an active state');
+
+    await TripModel.setMaintenance(id, under_maintenance);
+
+    if (under_maintenance) {
+      if (trip.client_id) {
+        await NotificationModel.create({
+          userId: trip.client_id,
+          title: 'Shipment Under Maintenance',
+          message: `Your shipment (trip ${trip.booking_number || id}) has been marked under maintenance by the driver. We'll update you once it's back on the way.`,
+          type: 'maintenance',
+          meta: { trip_id: id, booking_id: trip.booking_id },
+        });
+      }
+      const { users: admins } = await UserModel.findAll({ role: 'admin', limit: 100 });
+      await Promise.all((admins || []).map((admin) => NotificationModel.create({
+        userId: admin.id,
+        title: 'Trip Marked Under Maintenance',
+        message: `Driver ${trip.driver_name || trip.driver_id} marked trip ${trip.booking_number || id} as under maintenance.${trip.driver_phone ? ` Contact them at ${trip.driver_phone}.` : ''}`,
+        type: 'maintenance',
+        meta: { trip_id: id, booking_id: trip.booking_id, driver_id: trip.driver_id },
+      })));
+    } else if (trip.client_id) {
+      await NotificationModel.create({
+        userId: trip.client_id,
+        title: 'Shipment Back On The Way',
+        message: `Your shipment (trip ${trip.booking_number || id}) is no longer under maintenance and is back on its way.`,
+        type: 'maintenance',
+        meta: { trip_id: id, booking_id: trip.booking_id },
+      });
+    }
+
+    await AuditLogModel.log({
+      userId: req.user.id,
+      action: under_maintenance ? 'TRIP_MAINTENANCE_ON' : 'TRIP_MAINTENANCE_OFF',
+      entity: 'trips',
+      entityId: id,
+      meta: { under_maintenance },
+      ipAddress: req.ip,
+    });
+
+    logger.info(`Trip ${id} maintenance -> ${under_maintenance} by driver ${req.user.id}`);
+    const full = await TripModel.findById(id);
+    const timeline = await TripModel.getTimeline(id);
+    await emitTripStatusUpdate(full || trip, timeline);
+    return successResponse(
+      res, 200,
+      under_maintenance ? 'Trip marked under maintenance' : 'Maintenance cleared',
+      { trip: await projectTrip(full || trip, timeline) }
+    );
+  } catch (err) {
+    next(err);
+  }
+};
+
 // ─── POST /api/trips/:id/report-issue ─────────────────────────────────────────
 const reportIssue = async (req, res, next) => {
   try {
@@ -1513,6 +1587,7 @@ const getPodFile = async (req, res, next) => {
 
 module.exports = {
   listTrips, getActiveTrip, getUpcomingTrip, getDriverDashboardSummary, getTrip, getTripByBooking, updateTripStatus, completeTripStop, declineTrip, updateTripLocation,
+  toggleMaintenance,
   reportIssue, listIncidents, resolveIncident, updateMechanicRequest, uploadPod, verifyPod, rejectPod, collectPayment, getPodFile,
   createPaymentQrCode, getPaymentQrStatus, getPaymentQrImage, finalizeTripPayment,
 };
