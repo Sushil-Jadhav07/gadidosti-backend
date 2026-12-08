@@ -30,23 +30,44 @@ const TRUCK_OPTIONS = [
 ];
 const TRUCK_LABEL = Object.fromEntries(TRUCK_OPTIONS.map((t) => [t.value, t.label]));
 
+// A quick-pick list for the common cases — "Other" drops into one follow-up free-text question
+// rather than forcing every possible good into this list.
+const MATERIAL_OPTIONS = [
+  { value: 'general_goods', label: 'General Goods', description: 'Household items, boxes, etc.' },
+  { value: 'construction', label: 'Construction Material', description: 'Cement, sand, bricks, steel' },
+  { value: 'agricultural', label: 'Agricultural Produce', description: 'Grains, vegetables, fruits' },
+  { value: 'industrial', label: 'Industrial Equipment', description: 'Machinery, tools' },
+  { value: 'furniture', label: 'Furniture' },
+  { value: 'electronics', label: 'Electronics / Appliances' },
+  { value: 'other', label: 'Other', description: "Tell us what it is" },
+];
+const MATERIAL_LABEL = Object.fromEntries(MATERIAL_OPTIONS.map((m) => [m.value, m.label]));
+
 const GREETING =
   "👋 Hi! It looks like we don't have automatic booking set up for your area yet, but we can " +
   'still arrange a truck for you manually.\n\n' +
-  "Let's get a few details.\n\n📍 What's your *pickup location*? (area, landmark or full address)";
-const RESTART_PROMPT = "Let's start again. 📍 What's your pickup location?";
-const ASK_DROP = '📍 And where should it be delivered? (drop location)';
+  "Let's get a few details.\n\n" + askLocationText('pickup');
+const RESTART_PROMPT = "Let's start again.\n\n" + askLocationText('pickup');
 const ASK_TRUCK_BODY = '🚛 Which truck size do you need?';
 const ASK_TRUCK_BUTTON = 'Select Truck';
-const ASK_MATERIAL = '📦 What goods will you be transporting?';
+const ASK_MATERIAL_BODY = '📦 What goods will you be transporting?';
+const ASK_MATERIAL_BUTTON = 'Select Goods';
+const ASK_MATERIAL_OTHER = 'Please tell us what the goods are.';
 const ASK_NAME = '🙋 Lastly, what name should we book this under?';
-const UNRECOGNIZED_REPLY = "Sorry, I didn't catch that — please reply with text.";
+const UNRECOGNIZED_REPLY = "Sorry, I didn't catch that — please reply with text, or share a location using the 📎 attachment icon.";
+
+// Shared pickup/drop prompt text — same question shape either way, just the label swapped.
+function askLocationText(which) {
+  const label = which === 'pickup' ? 'pickup location' : 'drop location';
+  return `📍 What's your *${label}*? Type the address, or tap the 📎 attachment icon and choose *Location* to share it directly.`;
+}
+const ASK_DROP = askLocationText('drop');
 
 const provider = () => getWhatsappProvider();
 
-// Reads whatever a WhatsApp message actually carries — free text, or a tap on a button/list
-// reply — as one normalized shape. null for anything this bot doesn't handle (image, location,
-// audio, etc.), so the caller can fall back to a "please reply with text" nudge instead of
+// Reads whatever a WhatsApp message actually carries — free text, a tap on a button/list reply,
+// or a shared location pin — as one normalized shape. null for anything else this bot doesn't
+// handle (image, audio, document, etc.), so the caller can fall back to a nudge instead of
 // silently losing the customer's turn.
 const readIncoming = (message) => {
   if (message.type === 'text' && message.text?.body) {
@@ -56,8 +77,28 @@ const readIncoming = (message) => {
     const reply = message.interactive?.button_reply || message.interactive?.list_reply;
     if (reply?.id) return { kind: 'reply', id: reply.id, title: reply.title };
   }
+  if (message.type === 'location' && message.location) {
+    const { latitude, longitude, name, address } = message.location;
+    // A live/current-location share often has no name/address at all, just coordinates — fall
+    // back to a plain "Shared location (lat, lng)" label so there's always something readable to
+    // store/display, while the real lat/lng are kept separately for an exact map pin.
+    const label = [name, address].filter(Boolean).join(', ') || `Shared location (${latitude}, ${longitude})`;
+    return { kind: 'location', label, latitude, longitude };
+  }
   return null;
 };
+
+// Accepts either a typed address (kind: 'text') or a shared pin (kind: 'location') for a
+// pickup/drop answer — returns the {text, lat, lng} to store, or null if this message isn't
+// either of those shapes.
+const readLocationAnswer = (incoming) => {
+  if (incoming.kind === 'text') return { text: incoming.value, lat: null, lng: null };
+  if (incoming.kind === 'location') return { text: incoming.label, lat: incoming.latitude, lng: incoming.longitude };
+  return null;
+};
+
+const truckListRows = () => TRUCK_OPTIONS.map((t) => ({ id: `truck_${t.value}`, title: t.label, description: t.capacity }));
+const materialListRows = () => MATERIAL_OPTIONS.map((m) => ({ id: `material_${m.value}`, title: m.label, description: m.description }));
 
 const sendRecap = async (to, data) => provider().sendButtons({
   to,
@@ -90,7 +131,11 @@ const createLeadBooking = async (phone, data) => {
   const booking = await BookingModel.create({
     clientId: client.id,
     pickupLocation: data.pickup,
+    pickupLat: data.pickupLat,
+    pickupLng: data.pickupLng,
     dropLocation: data.drop,
+    dropLat: data.dropLat,
+    dropLng: data.dropLng,
     truckType: TRUCK_LABEL[data.truckCategory] || data.truckCategory,
     truckCategory: data.truckCategory,
     material: data.material,
@@ -101,11 +146,12 @@ const createLeadBooking = async (phone, data) => {
     source: 'whatsapp',
   });
 
+  const pinNote = data.pickupLat != null && data.dropLat != null ? ' (exact pins shared for both ends)' : '';
   const { users: admins } = await UserModel.findAll({ role: 'admin', limit: 100 });
   await Promise.all((admins || []).map((admin) => NotificationModel.create({
     userId: admin.id,
     title: 'New WhatsApp booking lead',
-    message: `${data.name} (${phone}) requested a truck via WhatsApp — ${data.pickup} to ${data.drop}, ${TRUCK_LABEL[data.truckCategory] || data.truckCategory}. No KYC/pricing done yet — needs a manual follow-up call.`,
+    message: `${data.name} (${phone}) requested a truck via WhatsApp — ${data.pickup} to ${data.drop}, ${TRUCK_LABEL[data.truckCategory] || data.truckCategory}${pinNote}. No KYC/pricing done yet — needs a manual follow-up call.`,
     type: 'booking',
     meta: { booking_id: booking.id },
   })));
@@ -139,41 +185,55 @@ const handleIncomingMessage = async (message) => {
 
     switch (conversation.step) {
       case 'awaiting_pickup': {
-        if (incoming.kind !== 'text') { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
-        await WhatsappConversationModel.save(phone, { step: 'awaiting_drop', data: { pickup: incoming.value } });
+        const location = readLocationAnswer(incoming);
+        if (!location) { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
+        await WhatsappConversationModel.save(phone, {
+          step: 'awaiting_drop',
+          data: { pickup: location.text, pickupLat: location.lat, pickupLng: location.lng },
+        });
         await provider().sendText({ to: phone, body: ASK_DROP });
         return;
       }
 
       case 'awaiting_drop': {
-        if (incoming.kind !== 'text') { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
-        await WhatsappConversationModel.save(phone, { step: 'awaiting_truck_type', data: { drop: incoming.value } });
-        await provider().sendList({
-          to: phone,
-          body: ASK_TRUCK_BODY,
-          buttonText: ASK_TRUCK_BUTTON,
-          rows: TRUCK_OPTIONS.map((t) => ({ id: `truck_${t.value}`, title: t.label, description: t.capacity })),
+        const location = readLocationAnswer(incoming);
+        if (!location) { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
+        await WhatsappConversationModel.save(phone, {
+          step: 'awaiting_truck_type',
+          data: { drop: location.text, dropLat: location.lat, dropLng: location.lng },
         });
+        await provider().sendList({ to: phone, body: ASK_TRUCK_BODY, buttonText: ASK_TRUCK_BUTTON, rows: truckListRows() });
         return;
       }
 
       case 'awaiting_truck_type': {
         const truckCategory = incoming.kind === 'reply' ? incoming.id.replace(/^truck_/, '') : null;
         if (!truckCategory || !TRUCK_LABEL[truckCategory]) {
-          await provider().sendList({
-            to: phone,
-            body: `Please pick one from the list.\n\n${ASK_TRUCK_BODY}`,
-            buttonText: ASK_TRUCK_BUTTON,
-            rows: TRUCK_OPTIONS.map((t) => ({ id: `truck_${t.value}`, title: t.label, description: t.capacity })),
-          });
+          await provider().sendList({ to: phone, body: `Please pick one from the list.\n\n${ASK_TRUCK_BODY}`, buttonText: ASK_TRUCK_BUTTON, rows: truckListRows() });
           return;
         }
         await WhatsappConversationModel.save(phone, { step: 'awaiting_material', data: { truckCategory } });
-        await provider().sendText({ to: phone, body: ASK_MATERIAL });
+        await provider().sendList({ to: phone, body: ASK_MATERIAL_BODY, buttonText: ASK_MATERIAL_BUTTON, rows: materialListRows() });
         return;
       }
 
       case 'awaiting_material': {
+        const materialKey = incoming.kind === 'reply' ? incoming.id.replace(/^material_/, '') : null;
+        if (!materialKey || !MATERIAL_LABEL[materialKey]) {
+          await provider().sendList({ to: phone, body: `Please pick one from the list.\n\n${ASK_MATERIAL_BODY}`, buttonText: ASK_MATERIAL_BUTTON, rows: materialListRows() });
+          return;
+        }
+        if (materialKey === 'other') {
+          await WhatsappConversationModel.save(phone, { step: 'awaiting_material_other' });
+          await provider().sendText({ to: phone, body: ASK_MATERIAL_OTHER });
+          return;
+        }
+        await WhatsappConversationModel.save(phone, { step: 'awaiting_name', data: { material: MATERIAL_LABEL[materialKey] } });
+        await provider().sendText({ to: phone, body: ASK_NAME });
+        return;
+      }
+
+      case 'awaiting_material_other': {
         if (incoming.kind !== 'text') { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
         await WhatsappConversationModel.save(phone, { step: 'awaiting_name', data: { material: incoming.value } });
         await provider().sendText({ to: phone, body: ASK_NAME });
@@ -221,4 +281,4 @@ const handleIncomingMessage = async (message) => {
   }
 };
 
-module.exports = { handleIncomingMessage, TRUCK_OPTIONS };
+module.exports = { handleIncomingMessage, TRUCK_OPTIONS, MATERIAL_OPTIONS };
