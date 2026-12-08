@@ -1,7 +1,10 @@
 const express = require('express');
 const router = express.Router();
 
-const { listDevices, getDeviceByName, getDeviceByImei, linkDeviceToTruck } = require('../controllers/tracking.controller');
+const {
+  listDevices, getDeviceByName, getDeviceByImei, linkDeviceToTruck,
+  getTripReportSummary, getTripReportForDevice, getAlerts, getDeviceHistory,
+} = require('../controllers/tracking.controller');
 const { authenticate, authorize, requireAdminPage } = require('../middleware/auth.middleware');
 const { linkDeviceToTruckValidation } = require('../validations/tracking.validation');
 const validate = require('../middleware/validate.middleware');
@@ -126,5 +129,128 @@ router.get('/tracking/devices/imei/:imei', authenticate, authorize('admin', 'sta
 // admin/staff only — gps_owner's own visibility is scoped separately (Users.jsx's Device Access
 // editor), and must never be self-expandable by relinking devices onto new trucks.
 router.patch('/tracking/devices/:imei/link-truck', authenticate, authorize('admin', 'staff'), requireAdminPage('tracking'), linkDeviceToTruckValidation, validate, linkDeviceToTruck);
+
+/**
+ * @swagger
+ * /api/tracking/reports/trips:
+ *   get:
+ *     tags: [Tracking]
+ *     summary: Trip Report — one summary row per allowed vehicle for a date range (GPS owner app)
+ *     description: |
+ *       No vendor trip API exists — derived server-side from gps_position_history (see
+ *       src/services/gpsTripDerivation.js), written by the gpsPollSweep.js poller. Defaults to
+ *       today 00:00 IST through now; capped at 31 days.
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: from
+ *         schema: { type: string, format: date-time }
+ *       - in: query
+ *         name: to
+ *         schema: { type: string, format: date-time }
+ *     responses:
+ *       200:
+ *         description: Trip report fetched
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/SuccessResponse' }
+ */
+router.get('/tracking/reports/trips', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getTripReportSummary);
+
+/**
+ * @swagger
+ * /api/tracking/reports/trips/{imei}:
+ *   get:
+ *     tags: [Tracking]
+ *     summary: Trip Report — one entry per derived trip for a single vehicle (GPS owner app)
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: imei
+ *         required: true
+ *         schema: { type: string }
+ *       - in: query
+ *         name: from
+ *         schema: { type: string, format: date-time }
+ *       - in: query
+ *         name: to
+ *         schema: { type: string, format: date-time }
+ *     responses:
+ *       200:
+ *         description: Trip list fetched
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/SuccessResponse' }
+ *       404:
+ *         description: Device not found
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/ErrorResponse' }
+ */
+router.get('/tracking/reports/trips/:imei', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getTripReportForDevice);
+
+/**
+ * @swagger
+ * /api/tracking/alerts:
+ *   get:
+ *     tags: [Tracking]
+ *     summary: Every alert on the user's allowed vehicles for one IST calendar day, newest first (GPS owner app)
+ *     description: |
+ *       Written by gpsPollSweep.js as it diffs each poll against the previous one —
+ *       ignition_on/ignition_off/overspeed/power_cut/low_battery/sos. harsh_braking/tamper/
+ *       geofence_in/geofence_out are not yet derivable (vendor sends no history for them on
+ *       this account) — known gap, deferred.
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: date
+ *         schema: { type: string, example: "2026-12-01" }
+ *     responses:
+ *       200:
+ *         description: Alerts fetched
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/SuccessResponse' }
+ */
+router.get('/tracking/alerts', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getAlerts);
+
+/**
+ * @swagger
+ * /api/tracking/devices/{imei}/history:
+ *   get:
+ *     tags: [Tracking]
+ *     summary: Playback — raw route points plus stops/trips/km/alerts totals for a range (GPS owner app)
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: imei
+ *         required: true
+ *         schema: { type: string }
+ *       - in: query
+ *         name: from
+ *         schema: { type: string, format: date-time }
+ *       - in: query
+ *         name: to
+ *         schema: { type: string, format: date-time }
+ *       - in: query
+ *         name: interval_sec
+ *         schema: { type: integer }
+ *     responses:
+ *       200:
+ *         description: History fetched
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/SuccessResponse' }
+ *       404:
+ *         description: Device not found
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/ErrorResponse' }
+ */
+router.get('/tracking/devices/:imei/history', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getDeviceHistory);
 
 module.exports = router;

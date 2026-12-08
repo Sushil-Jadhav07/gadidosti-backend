@@ -85,7 +85,12 @@ class TruckModel {
   // tracking.controller.js).
   static async findByGpsImei(imei) {
     if (!imei) return null;
-    const result = await pool.query(`SELECT id, registration FROM trucks WHERE gps_device_imei = $1`, [imei]);
+    const result = await pool.query(
+      `SELECT t.id, t.registration, t.driver_id, d.name AS driver_name, d.phone AS driver_phone
+       FROM trucks t LEFT JOIN users d ON d.id = t.driver_id
+       WHERE t.gps_device_imei = $1`,
+      [imei]
+    );
     return result.rows[0] || null;
   }
 

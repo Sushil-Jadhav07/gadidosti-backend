@@ -11,6 +11,7 @@ const { startStaleDriverLocationSweep } = require('./cron/staleDriverLocationSwe
 const { startScheduledBookingBroadcastSweep } = require('./cron/scheduledBookingBroadcastSweep');
 const { startMonthlyPostpaidBillSweep } = require('./cron/monthlyPostpaidBillSweep');
 const { startBookingSearchStuckSweep } = require('./cron/bookingSearchStuckSweep');
+const { startGpsPollSweep } = require('./cron/gpsPollSweep');
 
 const PORT = process.env.PORT || 5000;
 
@@ -52,6 +53,7 @@ const startServer = async () => {
   startScheduledBookingBroadcastSweep();
   startMonthlyPostpaidBillSweep();
   startBookingSearchStuckSweep();
+  startGpsPollSweep();
 
   server.listen(PORT, () => {
     logger.info(`🚀 SSK Logistics Auth API running on port ${PORT}`);

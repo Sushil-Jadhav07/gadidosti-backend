@@ -23,6 +23,13 @@ class FakeLocationProvider extends LocationProvider {
     return null;
   }
 
+  // Not part of the base LocationProvider interface (see GoogleMapsLocationProvider.
+  // reverseGeocode) — a canned value so addressCache.js works identically in dev/test whether
+  // or not a real Google Maps key is configured.
+  async reverseGeocode({ lat, lng }) {
+    return { address: `Near ${Number(lat).toFixed(2)}, ${Number(lng).toFixed(2)}` };
+  }
+
   async getDistance({ from, to }) {
     const key = `${from}|${to}`;
     if (!(key in DISTANCE_MAP)) return null;

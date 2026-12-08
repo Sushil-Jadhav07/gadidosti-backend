@@ -2,11 +2,38 @@ const BoltTrackingProvider = require('../providers/tracking/BoltTrackingProvider
 const TrackingLastKnownModel = require('../models/trackingLastKnown.model');
 const TruckModel = require('../models/truck.model');
 const GpsOwnerDeviceModel = require('../models/gpsOwnerDevice.model');
+const GpsPositionHistoryModel = require('../models/gpsPositionHistory.model');
+const GpsAlertModel = require('../models/gpsAlert.model');
 const AuditLogModel = require('../models/auditLog.model');
+const { getCachedAddress } = require('../services/addressCache');
+const { deriveTripsAndStops } = require('../services/gpsTripDerivation');
 const { successResponse, errorResponse } = require('../utils/response');
 const logger = require('../utils/logger');
 
 const provider = new BoltTrackingProvider();
+
+// IST midnight for "today" — same UTC+5:30 offset-arithmetic convention already used elsewhere
+// in this app (e.g. pricing.model.js's isNightTime), avoiding any dependency on the server's
+// own configured timezone.
+const istDayStart = (at = new Date()) => {
+  const ist = new Date(at.getTime() + 5.5 * 60 * 60 * 1000);
+  const istMidnightUtc = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate(), 0, 0, 0);
+  return new Date(istMidnightUtc - 5.5 * 60 * 60 * 1000);
+};
+
+const MAX_RANGE_DAYS = 31;
+// Shared from/to parsing for every report endpoint — spec: defaults to today 00:00 IST to now,
+// capped at 31 days, ISO-8601 with timezone.
+const parseDateRange = (req) => {
+  const now = new Date();
+  let from = req.query.from ? new Date(req.query.from) : istDayStart(now);
+  let to = req.query.to ? new Date(req.query.to) : now;
+  if (Number.isNaN(from.getTime())) from = istDayStart(now);
+  if (Number.isNaN(to.getTime())) to = now;
+  const maxMs = MAX_RANGE_DAYS * 24 * 3600 * 1000;
+  if (to.getTime() - from.getTime() > maxMs) from = new Date(to.getTime() - maxMs);
+  return { from, to };
+};
 
 // null (unscoped) for admin/staff — they see every device, same as always. For a gps_owner, the
 // set of device IMEIs an admin has explicitly granted (see Users.jsx's Device Access editor /
@@ -20,14 +47,40 @@ const getAllowedImeis = async (req) => {
 
 // Merges "which of our trucks (if any) this device is linked to" onto a raw device reading —
 // the Bolt vendor has no concept of our trucks at all, so this is the only place that join ever
-// happens. Best-effort: a lookup failure just leaves the device without truck info rather than
-// failing the whole request over it.
+// happens. Also where the 6 extra GPS-app device fields (odometer, today_km, fuel_pct, address,
+// driver) get added — all additive, the original raw Bolt fields are kept as-is. Best-effort: a
+// lookup failure just leaves the device without this extra info rather than failing the whole
+// request over it.
 const withLinkedTruck = async (device) => {
   if (!device?.deviceImei) return device;
   try {
     const truck = await TruckModel.findByGpsImei(device.deviceImei);
-    return { ...device, truckId: truck?.id || null, truckRegistration: truck?.registration || null };
-  } catch {
+    const [address, odometerRange] = await Promise.all([
+      getCachedAddress(device.latitude, device.longitude),
+      GpsPositionHistoryModel.findFirstAndLastOdometerSince(device.deviceImei, istDayStart()),
+    ]);
+    const todayKm = (odometerRange?.first_odometer != null && odometerRange?.last_odometer != null)
+      ? Math.max(0, Math.round((Number(odometerRange.last_odometer) - Number(odometerRange.first_odometer)) * 10) / 10)
+      : 0;
+    // The vendor sends fuel/soc as empty strings when no fuel sensor is fitted (confirmed live
+    // against the real account — every device returned '' for both) — only surface a real number.
+    const fuelRaw = device.fuel !== '' && device.fuel != null ? device.fuel : device.soc;
+    const fuelPct = fuelRaw !== '' && fuelRaw != null && Number.isFinite(Number(fuelRaw)) ? Math.round(Number(fuelRaw)) : null;
+    // totalDistance's unit is unconfirmed (see gpsPollSweep.js) — surfaced as-is here too, same caveat.
+    const odometer = Number.isFinite(Number(device.totalDistance)) ? Math.round(Number(device.totalDistance)) : null;
+
+    return {
+      ...device,
+      truckId: truck?.id || null,
+      truckRegistration: truck?.registration || null,
+      odometer,
+      todayKm,
+      fuelPct,
+      address,
+      driver: truck?.driver_id ? { name: truck.driver_name || null, phone: truck.driver_phone || null } : null,
+    };
+  } catch (err) {
+    logger.warn(`withLinkedTruck: extra-field lookup failed for ${device.deviceImei}: ${err.message}`);
     return { ...device, truckId: null, truckRegistration: null };
   }
 };
@@ -196,4 +249,177 @@ const linkDeviceToTruck = async (req, res, next) => {
   }
 };
 
-module.exports = { listDevices, getDeviceByName, getDeviceByImei, linkDeviceToTruck };
+// Every allowed device's own imei list — admin/staff get the live vendor list (or, if that
+// call fails, whatever's cached); gps_owner is restricted to their granted set regardless.
+const listAllowedImeis = async (req) => {
+  const allowedImeis = await getAllowedImeis(req);
+  if (allowedImeis) return [...allowedImeis];
+  const devices = await provider.getAllDevices();
+  if (devices) return devices.map((d) => d.deviceImei).filter(Boolean);
+  const cached = await TrackingLastKnownModel.findAll();
+  return cached.map((r) => r.device_imei);
+};
+
+// ─── GET /api/tracking/reports/trips ──────────────────────────────────────────
+// One summary row per allowed vehicle for the range — trips/stops derived from
+// gps_position_history via gpsTripDerivation.js (no vendor trip API exists to call instead).
+const getTripReportSummary = async (req, res, next) => {
+  try {
+    const { from, to } = parseDateRange(req);
+    const imeis = await listAllowedImeis(req);
+
+    const report = await Promise.all(imeis.map(async (imei) => {
+      const [positions, alerts, truck] = await Promise.all([
+        GpsPositionHistoryModel.findByImeiInRange(imei, from, to),
+        GpsAlertModel.findByImeiInRange(imei, from, to),
+        TruckModel.findByGpsImei(imei),
+      ]);
+      const { trips } = deriveTripsAndStops(positions, alerts);
+      return {
+        imei,
+        truckRegistration: truck?.registration || null,
+        driver: truck?.driver_name || null,
+        trips: trips.length,
+        km: Math.round(trips.reduce((s, t) => s + t.km, 0) * 10) / 10,
+        running_sec: trips.reduce((s, t) => s + t.runningSec, 0),
+        idle_sec: trips.reduce((s, t) => s + t.idleSec, 0),
+        avg_speed: trips.length ? Math.round(trips.reduce((s, t) => s + t.avgSpeed, 0) / trips.length) : 0,
+        max_speed: trips.reduce((m, t) => Math.max(m, t.maxSpeed), 0),
+        overspeed_count: trips.reduce((s, t) => s + t.overspeedCount, 0),
+        alerts: trips.reduce((s, t) => s + t.alertsCount, 0),
+      };
+    }));
+    return successResponse(res, 200, 'Trip report fetched', { report });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/tracking/reports/trips/:imei ────────────────────────────────────
+// One entry per actual derived trip for this one vehicle.
+const getTripReportForDevice = async (req, res, next) => {
+  try {
+    const { imei } = req.params;
+    const allowedImeis = await getAllowedImeis(req);
+    if (allowedImeis && !allowedImeis.has(imei)) return errorResponse(res, 404, 'Device not found');
+
+    const { from, to } = parseDateRange(req);
+    const [positions, alerts, truck] = await Promise.all([
+      GpsPositionHistoryModel.findByImeiInRange(imei, from, to),
+      GpsAlertModel.findByImeiInRange(imei, from, to),
+      TruckModel.findByGpsImei(imei),
+    ]);
+    const { trips } = deriveTripsAndStops(positions, alerts);
+
+    const withLocations = await Promise.all(trips.map(async (t) => ({
+      no: t.no,
+      driver: truck?.driver_name || null,
+      start_time: t.startTime,
+      end_time: t.endTime,
+      start_odometer: t.startOdometerKm,
+      end_odometer: t.endOdometerKm,
+      start_location: { address: await getCachedAddress(t.startLatitude, t.startLongitude), lat: t.startLatitude, lng: t.startLongitude },
+      end_location: { address: await getCachedAddress(t.endLatitude, t.endLongitude), lat: t.endLatitude, lng: t.endLongitude },
+      running_sec: t.runningSec,
+      // No separate "ignition off but not yet a trip-break" concept exists in the derivation —
+      // idle_sec and stop_sec both reflect the same "stationary within this trip" time.
+      idle_sec: t.idleSec,
+      stop_sec: t.idleSec,
+      km: t.km,
+      avg_speed: t.avgSpeed,
+      max_speed: t.maxSpeed,
+      alerts: t.alertsCount,
+      overspeed_count: t.overspeedCount,
+    })));
+    return successResponse(res, 200, 'Trip list fetched', { trips: withLocations });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/tracking/alerts?date=YYYY-MM-DD ─────────────────────────────────
+const getAlerts = async (req, res, next) => {
+  try {
+    const dateStr = req.query.date;
+    const dayStart = dateStr ? new Date(`${dateStr}T00:00:00+05:30`) : istDayStart();
+    if (Number.isNaN(dayStart.getTime())) return errorResponse(res, 422, 'Invalid date — expected YYYY-MM-DD');
+    const dayEnd = new Date(dayStart.getTime() + 24 * 3600 * 1000 - 1);
+
+    const imeis = await listAllowedImeis(req);
+    const rows = await GpsAlertModel.findForImeisOnDate(imeis, dayStart, dayEnd);
+    const alerts = await Promise.all(rows.map(async (a) => {
+      const truck = await TruckModel.findByGpsImei(a.device_imei);
+      return {
+        imei: a.device_imei,
+        truckRegistration: truck?.registration || null,
+        type: a.type,
+        time: a.occurred_at,
+        location: {
+          address: await getCachedAddress(a.latitude, a.longitude),
+          lat: a.latitude != null ? Number(a.latitude) : null,
+          lng: a.longitude != null ? Number(a.longitude) : null,
+        },
+        value: a.value,
+      };
+    }));
+    return successResponse(res, 200, 'Alerts fetched', { alerts });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/tracking/devices/:imei/history?from=&to=&interval_sec= ─────────────────────────
+// Playback — raw points (optionally thinned to interval_sec apart) plus stops/trips/km/alerts
+// totals for the range, all from gps_position_history/gps_alerts via the same derivation trip
+// report uses, so the two screens can never disagree about what counts as a trip/stop.
+const getDeviceHistory = async (req, res, next) => {
+  try {
+    const { imei } = req.params;
+    const allowedImeis = await getAllowedImeis(req);
+    if (allowedImeis && !allowedImeis.has(imei)) return errorResponse(res, 404, 'Device not found');
+
+    const { from, to } = parseDateRange(req);
+    const intervalSec = req.query.interval_sec ? Math.max(1, parseInt(req.query.interval_sec, 10)) : null;
+
+    const [positions, alerts] = await Promise.all([
+      GpsPositionHistoryModel.findByImeiInRange(imei, from, to),
+      GpsAlertModel.findByImeiInRange(imei, from, to),
+    ]);
+    const { trips, stops } = deriveTripsAndStops(positions, alerts);
+
+    let points = positions;
+    if (intervalSec) {
+      points = [];
+      let lastT = null;
+      for (const p of positions) {
+        const t = new Date(p.recorded_at).getTime();
+        if (lastT == null || (t - lastT) / 1000 >= intervalSec) {
+          points.push(p);
+          lastT = t;
+        }
+      }
+    }
+
+    return successResponse(res, 200, 'History fetched', {
+      points: points.map((p) => ({
+        lat: p.latitude != null ? Number(p.latitude) : null,
+        lng: p.longitude != null ? Number(p.longitude) : null,
+        time: p.recorded_at,
+        speed: p.speed != null ? Number(p.speed) : null,
+        course: p.course != null ? Number(p.course) : null,
+        ignition: p.ignition,
+      })),
+      stops: stops.map((s) => ({ lat: s.latitude, lng: s.longitude, arrival: s.arrival, duration_sec: s.durationSec })),
+      trips: trips.length,
+      km: Math.round(trips.reduce((s, t) => s + t.km, 0) * 10) / 10,
+      alerts: alerts.length,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+module.exports = {
+  listDevices, getDeviceByName, getDeviceByImei, linkDeviceToTruck,
+  getTripReportSummary, getTripReportForDevice, getAlerts, getDeviceHistory,
+};

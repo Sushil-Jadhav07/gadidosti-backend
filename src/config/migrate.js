@@ -1896,6 +1896,52 @@ const runMigrations = async (client) => {
       CREATE INDEX IF NOT EXISTS idx_trips_razorpay_payment_link_id ON trips(razorpay_payment_link_id) WHERE razorpay_payment_link_id IS NOT NULL;
     `);
 
+    // ── GPS TRACKING: POSITION HISTORY, ALERTS, REVERSE-GEOCODE CACHE ──
+    // The vendor (Roadcast, via BoltTrackingProvider) is live-snapshot only — no history/trip/
+    // alert endpoint exists on their side that this app calls, and tracking_last_known is a
+    // single overwritten row per device, not a history log (see its own migration comment). This
+    // is the actual time series, written by the new src/cron/gpsPollSweep.js poller, that powers
+    // Trip Report, Playback, and Alerts for the GPS owner app.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS gps_position_history (
+        id             UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        device_imei    TEXT NOT NULL,
+        recorded_at    TIMESTAMPTZ NOT NULL,
+        latitude       NUMERIC(9,6),
+        longitude      NUMERIC(9,6),
+        speed          NUMERIC(6,2),
+        course         NUMERIC(6,2),
+        ignition       BOOLEAN,
+        odometer_km    NUMERIC(10,2),
+        external_power BOOLEAN,
+        battery_level  INT,
+        created_at     TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_gps_position_history_imei_time ON gps_position_history(device_imei, recorded_at);
+
+      CREATE TABLE IF NOT EXISTS gps_alerts (
+        id            UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        device_imei   TEXT NOT NULL,
+        type          TEXT NOT NULL,
+        occurred_at   TIMESTAMPTZ NOT NULL,
+        latitude      NUMERIC(9,6),
+        longitude     NUMERIC(9,6),
+        value         TEXT,
+        created_at    TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_gps_alerts_imei_time ON gps_alerts(device_imei, occurred_at DESC);
+
+      -- Rounded to 3 decimal places (~111m grid) — keeps Google Geocoding billing down for
+      -- repeated/nearby positions, per the GPS spec's own suggestion.
+      CREATE TABLE IF NOT EXISTS geocode_cache (
+        lat_rounded   NUMERIC(6,3) NOT NULL,
+        lng_rounded   NUMERIC(6,3) NOT NULL,
+        address       TEXT,
+        updated_at    TIMESTAMPTZ DEFAULT NOW(),
+        PRIMARY KEY (lat_rounded, lng_rounded)
+      );
+    `);
+
     console.log('✅ Migrations complete!');
   } catch (err) {
     console.error('❌ Migration failed:', err.message);

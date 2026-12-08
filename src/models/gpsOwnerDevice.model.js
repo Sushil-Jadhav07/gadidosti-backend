@@ -11,6 +11,13 @@ class GpsOwnerDeviceModel {
     return result.rows.map((r) => r.device_imei);
   }
 
+  // The reverse of the above — every gps_owner granted this one device, used by
+  // gpsPollSweep.js to fan out an alert push notification to the right accounts only.
+  static async findOwnersForImei(imei) {
+    const result = await pool.query(`SELECT gps_owner_id FROM gps_owner_devices WHERE device_imei = $1`, [imei]);
+    return result.rows.map((r) => r.gps_owner_id);
+  }
+
   // Replaces the full set, not a merge — same convention as UserModel.updatePagePermissions
   // (the admin UI always sends the complete desired list, so a device unchecked there must
   // actually disappear, not just skip being re-added).
