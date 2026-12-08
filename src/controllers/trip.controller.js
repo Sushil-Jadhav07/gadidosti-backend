@@ -73,25 +73,25 @@ const BROKER_STATUS_MESSAGES = {
 // since an app customer already gets this via push/the in-app tracker and has no 24h messaging-
 // window concern the way a WhatsApp send does. 'completed' is handled separately, in the
 // isNewCompletion branch below, where the final payment-status context is already computed.
-// Reuses one generic template (wa_trip_status_update, {{1}}=booking_number, {{2}}=this text)
-// rather than a template per status — simpler to get Meta's template approval for.
-const WHATSAPP_STATUS_MESSAGES = {
-  picked_up: 'Your shipment has been picked up and is on its way.',
-  in_transit: 'Your shipment is in transit.',
-  delivered: 'Your shipment has been delivered.',
-  cancelled: 'Your booking has been cancelled.',
+// One concrete template per status (not one shared template with an open free-text variable) —
+// Meta's review flags a template whose entire body is "insert any text here" as high-risk for
+// smuggling marketing content under a Utility label, rejected regardless of wording.
+const WHATSAPP_STATUS_TEMPLATES = {
+  picked_up: 'wa_status_picked_up',
+  in_transit: 'wa_status_in_transit',
+  delivered: 'wa_status_delivered',
+  cancelled: 'wa_status_cancelled',
 };
 
 // Fire-and-forget — never let a WhatsApp/Meta hiccup block the status-update response a driver's
-// app is waiting on.
-const sendWhatsappStatusUpdate = (trip, statusMessage) => {
+// app is waiting on. Every one of these templates takes only {{1}}=booking_number.
+const sendWhatsappStatusUpdate = (trip, templateName) => {
   if (!trip.client_phone) return;
   getWhatsappProvider().sendTemplate({
     to: trip.client_phone,
-    templateName: 'wa_trip_status_update',
+    templateName,
     components: [{ type: 'body', parameters: [
       { type: 'text', text: trip.booking_number || '' },
-      { type: 'text', text: statusMessage },
     ] }],
   }).catch((err) => logger.error(`WhatsApp status update failed for trip ${trip.id}: ${err.message}`));
 };
@@ -723,12 +723,14 @@ const updateTripStatus = async (req, res, next) => {
       }
 
       if (trip.booking_source === 'whatsapp' && trip.client_phone) {
+        // Single concrete template, only {{1}}=booking_number — same reasoning as
+        // WHATSAPP_STATUS_TEMPLATES above: a second open free-text variable here would hit the
+        // same Meta "looks like it could carry marketing content" rejection.
         getWhatsappProvider().sendTemplate({
           to: trip.client_phone,
           templateName: 'wa_trip_completed',
           components: [{ type: 'body', parameters: [
             { type: 'text', text: trip.booking_number || '' },
-            { type: 'text', text: booking.payment_status === 'paid' ? 'Your invoice and payment receipt are ready.' : 'Your invoice is ready.' },
           ] }],
         }).catch((err) => logger.error(`WhatsApp completion message failed for trip ${id}: ${err.message}`));
       }
@@ -744,8 +746,8 @@ const updateTripStatus = async (req, res, next) => {
     // status context is already computed — this covers every OTHER milestone, including
     // 'cancelled' (the completion branch above never reaches this point for 'completed' on an
     // idempotent re-call, since that path returns early — so no duplicate sends either way).
-    if (trip.booking_source === 'whatsapp' && status !== 'completed' && WHATSAPP_STATUS_MESSAGES[status]) {
-      sendWhatsappStatusUpdate(trip, WHATSAPP_STATUS_MESSAGES[status]);
+    if (trip.booking_source === 'whatsapp' && status !== 'completed' && WHATSAPP_STATUS_TEMPLATES[status]) {
+      sendWhatsappStatusUpdate(trip, WHATSAPP_STATUS_TEMPLATES[status]);
     }
 
     if (trip.broker_id && BROKER_STATUS_MESSAGES[status]) {
