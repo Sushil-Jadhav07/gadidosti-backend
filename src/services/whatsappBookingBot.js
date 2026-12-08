@@ -1,7 +1,9 @@
 const { getWhatsappProvider } = require('../providers/whatsapp');
+const { getLocationProvider } = require('../providers/location');
 const WhatsappConversationModel = require('../models/whatsappConversation.model');
 const UserModel = require('../models/user.model');
 const BookingModel = require('../models/booking.model');
+const PricingModel = require('../models/pricing.model');
 const NotificationModel = require('../models/notification.model');
 const logger = require('../utils/logger');
 
@@ -16,6 +18,11 @@ const logger = require('../utils/logger');
 //     not-yet-matched booking already lands in; see AssignBookings.jsx).
 // Conversation state lives in `whatsapp_conversations` (one row per phone) since each webhook
 // delivery is its own stateless HTTP request — see whatsappConversation.model.js.
+//
+// Also doubles as the destination for the WhatsApp Business "Icebreakers"/"Commands" shortcuts
+// configured in Meta Business Manager (Book a truck / Get a price estimate / Track my shipment /
+// Talk to support) — tapping one just sends its label text as a normal message, so detectIntent()
+// below is how those are routed; there's no separate API for them.
 
 // A curated subset of src/constants/truckTypes.js's TRUCK_TYPES — enough range for a manual
 // lead, short enough to stay well under WhatsApp's 10-row list cap.
@@ -43,18 +50,19 @@ const MATERIAL_OPTIONS = [
 ];
 const MATERIAL_LABEL = Object.fromEntries(MATERIAL_OPTIONS.map((m) => [m.value, m.label]));
 
-const GREETING =
-  "👋 Hi! It looks like we don't have automatic booking set up for your area yet, but we can " +
-  'still arrange a truck for you manually.\n\n' +
-  "Let's get a few details.\n\n" + askLocationText('pickup');
-const RESTART_PROMPT = "Let's start again.\n\n" + askLocationText('pickup');
-const ASK_TRUCK_BODY = '🚛 Which truck size do you need?';
-const ASK_TRUCK_BUTTON = 'Select Truck';
-const ASK_MATERIAL_BODY = '📦 What goods will you be transporting?';
-const ASK_MATERIAL_BUTTON = 'Select Goods';
-const ASK_MATERIAL_OTHER = 'Please tell us what the goods are.';
-const ASK_NAME = '🙋 Lastly, what name should we book this under?';
-const UNRECOGNIZED_REPLY = "Sorry, I didn't catch that — please reply with text, or share a location using the 📎 attachment icon.";
+// Friendlier than the raw booking_status enum value for a customer reading it in chat.
+const STATUS_LABELS = {
+  pending: 'Pending — awaiting admin assignment',
+  confirmed: 'Confirmed',
+  assigned: 'Driver Assigned',
+  en_route_pickup: 'Driver En Route to Pickup',
+  picked_up: 'Picked Up',
+  in_transit: 'In Transit',
+  delivered: 'Delivered',
+  completed: 'Completed',
+  cancelled: 'Cancelled',
+  no_broker_available: 'No Driver Available Yet',
+};
 
 // Shared pickup/drop prompt text — same question shape either way, just the label swapped.
 function askLocationText(which) {
@@ -63,7 +71,35 @@ function askLocationText(which) {
 }
 const ASK_DROP = askLocationText('drop');
 
+const GREETING =
+  "👋 Hi! It looks like we don't have automatic booking set up for your area yet, but we can " +
+  'still arrange a truck for you manually.\n\n' +
+  "Let's get a few details.\n\n" + askLocationText('pickup');
+const RESTART_PROMPT = "Let's start again.\n\n" + askLocationText('pickup');
+const QUOTE_GREETING = "💰 Let's get you a price estimate.\n\n" + askLocationText('pickup');
+const ASK_TRUCK_BODY = '🚛 Which truck size do you need?';
+const ASK_TRUCK_BUTTON = 'Select Truck';
+const ASK_MATERIAL_BODY = '📦 What goods will you be transporting?';
+const ASK_MATERIAL_BUTTON = 'Select Goods';
+const ASK_MATERIAL_OTHER = 'Please tell us what the goods are.';
+const ASK_NAME = '🙋 What name should we book this under?';
+const ASK_EMAIL = '📧 What\'s your email address? (optional — reply "skip" if you\'d rather not share one)';
+const UNRECOGNIZED_REPLY = "Sorry, I didn't catch that — please reply with text, or share a location using the 📎 attachment icon.";
+const NO_BOOKING_FOUND = "You don't have any bookings with us yet. Want to book a truck? Just say \"Book a truck\".";
+
 const provider = () => getWhatsappProvider();
+
+// Very small keyword router for the four WhatsApp Icebreakers/Commands configured in Meta
+// Business Manager — these just send their label text as a plain message, so this is the only
+// place that text is ever interpreted. 'book' is the fallback for anything unmatched (including
+// a plain "Hi"), preserving the original behavior of every first message starting a booking.
+const detectIntent = (text) => {
+  const t = (text || '').toLowerCase();
+  if (t.includes('track')) return 'track';
+  if (t.includes('support') || t.includes('help')) return 'support';
+  if (t.includes('price') || t.includes('estimate') || t.includes('quote')) return 'quote';
+  return 'book';
+};
 
 // Reads whatever a WhatsApp message actually carries — free text, a tap on a button/list reply,
 // or a shared location pin — as one normalized shape. null for anything else this bot doesn't
@@ -108,7 +144,9 @@ const sendRecap = async (to, data) => provider().sendButtons({
     `📍 Drop: ${data.drop}\n` +
     `🚛 Truck: ${TRUCK_LABEL[data.truckCategory] || data.truckCategory}\n` +
     `📦 Goods: ${data.material}\n` +
-    `🙋 Name: ${data.name}\n\n` +
+    `🙋 Name: ${data.name}\n` +
+    (data.email ? `📧 Email: ${data.email}\n` : '') +
+    '\n' +
     "Our team will contact you shortly to confirm pricing and arrange a driver.",
   buttons: [
     { id: 'confirm_booking', title: 'Confirm' },
@@ -116,18 +154,34 @@ const sendRecap = async (to, data) => provider().sendButtons({
   ],
 });
 
+// An existing app/WhatsApp client account for this phone, if any — lets a returning customer
+// skip straight to the trip questions instead of re-asking name/email every time.
+const findRegisteredClient = async (phone) => {
+  const user = await UserModel.findByPhone(phone);
+  return user && user.role === 'client' ? user : null;
+};
+
 // Find-or-create the client account this phone number books under. Deliberately no password/
-// email/KYC — this account can't log into the app with a password until the customer later sets
+// KYC — this account can't log into the app with a password until the customer later sets
 // one (e.g. "forgot password"), which is fine: it only needs to exist so `bookings.client_id`
-// has somewhere valid to point.
-const resolveClient = async (phone, name) => {
+// has somewhere valid to point. Email is optional and best-effort: a collision with another
+// account's email (unique constraint) just drops it rather than failing the whole booking.
+const resolveClient = async (phone, name, email) => {
   const existing = await UserModel.findByPhone(phone);
   if (existing) return existing;
-  return UserModel.create({ name, phone, passwordHash: null, role: 'client' });
+  try {
+    return await UserModel.create({ name, phone, email: email || null, passwordHash: null, role: 'client' });
+  } catch (err) {
+    if (err.code === '23505') {
+      logger.warn(`whatsappBookingBot: email "${email}" already in use — creating client ${phone} without it`);
+      return UserModel.create({ name, phone, email: null, passwordHash: null, role: 'client' });
+    }
+    throw err;
+  }
 };
 
 const createLeadBooking = async (phone, data) => {
-  const client = await resolveClient(phone, data.name);
+  const client = await resolveClient(phone, data.name, data.email);
   const booking = await BookingModel.create({
     clientId: client.id,
     pickupLocation: data.pickup,
@@ -159,6 +213,94 @@ const createLeadBooking = async (phone, data) => {
   return booking;
 };
 
+// "Track my shipment" — read-only, answered immediately with no multi-step conversation.
+const handleTrackShipment = async (phone) => {
+  const user = await UserModel.findByPhone(phone);
+  if (!user) {
+    await provider().sendText({ to: phone, body: NO_BOOKING_FOUND });
+    return;
+  }
+  const { bookings } = await BookingModel.findAll({ role: 'client', userId: user.id, sort: 'desc', page: 1, limit: 1 });
+  const booking = bookings?.[0];
+  if (!booking) {
+    await provider().sendText({ to: phone, body: NO_BOOKING_FOUND });
+    return;
+  }
+  const driverLine = booking.driver_name
+    ? `🚚 Driver: ${booking.driver_name}${booking.driver_phone ? ` (${booking.driver_phone})` : ''}\n`
+    : '🚚 Driver: not assigned yet\n';
+  await provider().sendText({
+    to: phone,
+    body:
+      `📦 Booking #${booking.booking_number}\n` +
+      `Status: ${STATUS_LABELS[booking.status] || booking.status}\n` +
+      `📍 ${booking.pickup_location} → ${booking.drop_location}\n` +
+      driverLine,
+  });
+};
+
+// "Talk to support" — acknowledges the customer and fans out an admin notification, same pattern
+// as a new booking lead. No live-agent handoff exists (no human-takeover UI in this app) — this
+// is deliberately just "flag it for a manual callback", consistent with every other WhatsApp lead.
+const handleTalkToSupport = async (phone) => {
+  await provider().sendText({
+    to: phone,
+    body: '🙋 Got it — our support team will call you back on this number shortly.',
+  });
+  const { users: admins } = await UserModel.findAll({ role: 'admin', limit: 100 });
+  await Promise.all((admins || []).map((admin) => NotificationModel.create({
+    userId: admin.id,
+    title: 'WhatsApp support request',
+    message: `${phone} asked to talk to support via WhatsApp. Please call them back.`,
+    type: 'support',
+  })));
+};
+
+// "Get a price estimate" — computes a real fare (distance via the location provider, then
+// PricingModel.estimate, same engine the app's own quote screen uses) with no booking/lead
+// created and no admin notified. Best-effort: a distance-lookup or pricing failure just asks the
+// customer to book instead rather than leaving them with no reply at all.
+const sendPriceEstimate = async (phone, data) => {
+  try {
+    const from = data.pickupLat != null ? `${data.pickupLat},${data.pickupLng}` : data.pickup;
+    const to = data.dropLat != null ? `${data.dropLat},${data.dropLng}` : data.drop;
+    const distanceResult = await getLocationProvider().getDistance({ from, to });
+    if (!distanceResult) {
+      await provider().sendText({
+        to: phone,
+        body: "Sorry, we couldn't work out the distance for that route automatically. Say \"Book a truck\" to go ahead anyway — our team will confirm the price with you directly.",
+      });
+      return;
+    }
+    const breakdown = await PricingModel.estimate({
+      truckCategory: data.truckCategory,
+      transportType: 'inter',
+      distance: distanceResult.distanceKm,
+      durationMin: distanceResult.durationMin,
+      durationInTrafficMin: distanceResult.durationInTrafficMin,
+      pickupLat: data.pickupLat,
+      pickupLng: data.pickupLng,
+      pickupLocation: data.pickup,
+      dropLocation: data.drop,
+    });
+    await provider().sendText({
+      to: phone,
+      body:
+        `💰 Estimated price for ${TRUCK_LABEL[data.truckCategory] || data.truckCategory}:\n` +
+        `📍 ${data.pickup} → ${data.drop}\n` +
+        `📏 Distance: ~${Math.round(distanceResult.distanceKm)} km\n\n` +
+        `Estimated Total: ₹${breakdown.total}\n\n` +
+        'This is an estimate — the final price is confirmed when you book. Say "Book a truck" to go ahead.',
+    });
+  } catch (err) {
+    logger.error(`whatsapp price estimate failed for ${phone}: ${err.message}`);
+    await provider().sendText({
+      to: phone,
+      body: 'Sorry, something went wrong calculating your price. Say "Book a truck" to go ahead anyway and our team will quote you directly.',
+    });
+  }
+};
+
 // Entry point — called once per incoming message from whatsapp.controller.js, fire-and-forget
 // (the webhook itself already ack'd 200 before this runs). Never throws outward; any failure is
 // logged and, where possible, reported back to the customer as a generic apology instead of
@@ -172,8 +314,40 @@ const handleIncomingMessage = async (message) => {
     const isFreshStart = created || conversation.step === 'completed';
 
     if (isFreshStart) {
+      const freshIncoming = readIncoming(message);
+      const intent = detectIntent(freshIncoming?.kind === 'text' ? freshIncoming.value : '');
+
+      if (intent === 'track') {
+        await handleTrackShipment(phone);
+        await WhatsappConversationModel.save(phone, { step: 'completed', data: {} });
+        return;
+      }
+      if (intent === 'support') {
+        await handleTalkToSupport(phone);
+        await WhatsappConversationModel.save(phone, { step: 'completed', data: {} });
+        return;
+      }
+      if (intent === 'quote') {
+        await WhatsappConversationModel.save(phone, { step: 'quote_awaiting_pickup', data: {} });
+        await provider().sendText({ to: phone, body: QUOTE_GREETING });
+        return;
+      }
+
+      // Default/'book' intent — a brand-new booking request.
       if (!created) await WhatsappConversationModel.reset(phone);
-      await provider().sendText({ to: phone, body: GREETING });
+      const existingClient = await findRegisteredClient(phone);
+      if (existingClient) {
+        await WhatsappConversationModel.save(phone, {
+          step: 'awaiting_pickup',
+          data: { name: existingClient.name, email: existingClient.email || null, registered: true },
+        });
+        await provider().sendText({
+          to: phone,
+          body: `👋 Welcome back, ${existingClient.name}! Let's get your truck booked.\n\n${askLocationText('pickup')}`,
+        });
+      } else {
+        await provider().sendText({ to: phone, body: GREETING });
+      }
       return;
     }
 
@@ -228,21 +402,47 @@ const handleIncomingMessage = async (message) => {
           await provider().sendText({ to: phone, body: ASK_MATERIAL_OTHER });
           return;
         }
-        await WhatsappConversationModel.save(phone, { step: 'awaiting_name', data: { material: MATERIAL_LABEL[materialKey] } });
-        await provider().sendText({ to: phone, body: ASK_NAME });
+        if (conversation.data.registered) {
+          const updated = await WhatsappConversationModel.save(phone, { step: 'awaiting_confirmation', data: { material: MATERIAL_LABEL[materialKey] } });
+          await sendRecap(phone, updated.data);
+        } else {
+          await WhatsappConversationModel.save(phone, { step: 'awaiting_name', data: { material: MATERIAL_LABEL[materialKey] } });
+          await provider().sendText({ to: phone, body: ASK_NAME });
+        }
         return;
       }
 
       case 'awaiting_material_other': {
         if (incoming.kind !== 'text') { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
-        await WhatsappConversationModel.save(phone, { step: 'awaiting_name', data: { material: incoming.value } });
-        await provider().sendText({ to: phone, body: ASK_NAME });
+        if (conversation.data.registered) {
+          const updated = await WhatsappConversationModel.save(phone, { step: 'awaiting_confirmation', data: { material: incoming.value } });
+          await sendRecap(phone, updated.data);
+        } else {
+          await WhatsappConversationModel.save(phone, { step: 'awaiting_name', data: { material: incoming.value } });
+          await provider().sendText({ to: phone, body: ASK_NAME });
+        }
         return;
       }
 
       case 'awaiting_name': {
         if (incoming.kind !== 'text') { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
-        const updated = await WhatsappConversationModel.save(phone, { step: 'awaiting_confirmation', data: { name: incoming.value } });
+        await WhatsappConversationModel.save(phone, { step: 'awaiting_email', data: { name: incoming.value } });
+        await provider().sendText({ to: phone, body: ASK_EMAIL });
+        return;
+      }
+
+      case 'awaiting_email': {
+        if (incoming.kind !== 'text') { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
+        const raw = incoming.value.trim();
+        let email = null;
+        if (raw.toLowerCase() !== 'skip') {
+          if (!/^\S+@\S+\.\S+$/.test(raw)) {
+            await provider().sendText({ to: phone, body: 'That doesn\'t look like a valid email — please enter a valid email, or reply "skip".' });
+            return;
+          }
+          email = raw;
+        }
+        const updated = await WhatsappConversationModel.save(phone, { step: 'awaiting_confirmation', data: { email } });
         await sendRecap(phone, updated.data);
         return;
       }
@@ -251,6 +451,12 @@ const handleIncomingMessage = async (message) => {
         if (incoming.kind !== 'reply') { await sendRecap(phone, conversation.data); return; }
         if (incoming.id === 'start_over') {
           await WhatsappConversationModel.reset(phone);
+          const existingClient = await findRegisteredClient(phone);
+          if (existingClient) {
+            await WhatsappConversationModel.save(phone, {
+              data: { name: existingClient.name, email: existingClient.email || null, registered: true },
+            });
+          }
           await provider().sendText({ to: phone, body: RESTART_PROMPT });
           return;
         }
@@ -264,6 +470,41 @@ const handleIncomingMessage = async (message) => {
           return;
         }
         await sendRecap(phone, conversation.data);
+        return;
+      }
+
+      // ── Price-estimate sub-flow (separate from the booking flow above: no name/email, no
+      // booking/lead created, no admin notified — just a computed number) ──────────────────────
+      case 'quote_awaiting_pickup': {
+        const location = readLocationAnswer(incoming);
+        if (!location) { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
+        await WhatsappConversationModel.save(phone, {
+          step: 'quote_awaiting_drop',
+          data: { pickup: location.text, pickupLat: location.lat, pickupLng: location.lng },
+        });
+        await provider().sendText({ to: phone, body: ASK_DROP });
+        return;
+      }
+
+      case 'quote_awaiting_drop': {
+        const location = readLocationAnswer(incoming);
+        if (!location) { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
+        await WhatsappConversationModel.save(phone, {
+          step: 'quote_awaiting_truck',
+          data: { drop: location.text, dropLat: location.lat, dropLng: location.lng },
+        });
+        await provider().sendList({ to: phone, body: ASK_TRUCK_BODY, buttonText: ASK_TRUCK_BUTTON, rows: truckListRows() });
+        return;
+      }
+
+      case 'quote_awaiting_truck': {
+        const truckCategory = incoming.kind === 'reply' ? incoming.id.replace(/^truck_/, '') : null;
+        if (!truckCategory || !TRUCK_LABEL[truckCategory]) {
+          await provider().sendList({ to: phone, body: `Please pick one from the list.\n\n${ASK_TRUCK_BODY}`, buttonText: ASK_TRUCK_BUTTON, rows: truckListRows() });
+          return;
+        }
+        const updated = await WhatsappConversationModel.save(phone, { step: 'completed', data: { truckCategory } });
+        await sendPriceEstimate(phone, updated.data);
         return;
       }
 
