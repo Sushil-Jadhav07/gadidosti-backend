@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 
 const { listNearbyLogistics } = require('../controllers/logistics.controller');
-const { authenticate, authorize } = require('../middleware/auth.middleware');
+const { authenticate, authorize, requireAdminPage } = require('../middleware/auth.middleware');
 const validate = require('../middleware/validate.middleware');
 const logisticsSearchRateLimit = require('../middleware/logisticsSearchRateLimit.middleware');
 const { nearbyLogisticsValidation } = require('../validations/logistics.validation');
@@ -12,7 +12,7 @@ const { nearbyLogisticsValidation } = require('../validations/logistics.validati
  * /api/logistics/nearby:
  *   get:
  *     tags: [Logistics]
- *     summary: Find goods transport brokers and logistics companies (driver, broker)
+ *     summary: Find goods transport brokers and logistics companies (driver, admin, staff)
  *     description: >
  *       Live search of Google Maps listings, either by city name (`city`) or around coordinates
  *       (`latitude` + `longitude`, optional `radius_km`). Exactly one mode must be used; mixing
@@ -22,7 +22,10 @@ const { nearbyLogisticsValidation } = require('../validations/logistics.validati
  *       each at most, duplicates removed). Results are suggestions only - they are not verified
  *       by GadiDost (categoryVerified=false), are not GadiDost brokers and say nothing about
  *       available loads. Missing values are null. No trip is required and nothing is stored.
- *       Limited to 10 requests per minute per driver. Show with "Google Maps" attribution.
+ *       Limited to 10 requests per minute per caller. Show with "Google Maps" attribution.
+ *       admin/staff use this from the admin dashboard's Logistics Discovery page (staff needs
+ *       the 'logistics_discovery' page permission) — there was a broker-side page too, briefly;
+ *       it was removed in favor of this one admin-only page, so broker is no longer allowed here.
  *     security: [{ bearerAuth: [] }]
  *     parameters:
  *       - in: query
@@ -127,7 +130,8 @@ const { nearbyLogisticsValidation } = require('../validations/logistics.validati
 router.get(
   '/logistics/nearby',
   authenticate,
-  authorize('driver', 'broker'),
+  authorize('driver', 'admin', 'staff'),
+  requireAdminPage('logistics_discovery'),
   logisticsSearchRateLimit,
   nearbyLogisticsValidation,
   validate,

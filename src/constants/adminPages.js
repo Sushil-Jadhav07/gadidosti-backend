@@ -5,7 +5,7 @@
 const ADMIN_PAGE_KEYS = [
   'dashboard', 'bookings', 'drivers', 'trucks', 'tracking', 'chats', 'monthly_hiring',
   'users', 'brokers', 'pricing', 'invoices', 'incidents', 'disputes', 'kyc', 'analytics', 'settings',
-  'legal_pages', 'enquiries', 'mechanics',
+  'legal_pages', 'enquiries', 'mechanics', 'logistics_discovery',
 ];
 
 module.exports = { ADMIN_PAGE_KEYS };

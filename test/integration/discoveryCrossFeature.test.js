@@ -531,17 +531,24 @@ describe('routing, validation and access through real HTTP', () => {
     assert.equal((await get(urlPath, { role: 'admin' })).status, 200);
   });
 
-  test('logistics: driver and broker get through; everyone else is rejected', async () => {
+  test('logistics: driver and admin get through; staff needs the page permission; everyone else is rejected', async () => {
     process.env.PLACES_PROVIDER = 'fake';
     const urlPath = '/api/logistics/nearby?city=Nagpur';
-    for (const role of ['client', 'admin', 'staff', 'gps_owner', 'bot']) {
+    for (const role of ['client', 'broker', 'gps_owner', 'bot']) {
       const res = await get(urlPath, { role });
       assert.equal(res.status, 403, `${role} on ${urlPath}`);
-      assert.equal(res.body.message, 'Access denied. Required role: driver or broker');
+      assert.equal(res.body.message, 'Access denied. Required role: driver or admin or staff');
     }
+    // Rejected by requireAdminPage('logistics_discovery'), not by the role check — the
+    // standInAuth test user never carries page_permissions, so this mirrors an ungranted staff
+    // account exactly.
+    const staffRes = await get(urlPath, { role: 'staff' });
+    assert.equal(staffRes.status, 403);
+    assert.equal(staffRes.body.message, "You don't have access to this page. Ask an admin to grant it.");
+
     assert.equal((await get(urlPath, { role: null })).status, 401);
     assert.equal((await get(urlPath, { role: 'driver' })).status, 200);
-    assert.equal((await get(urlPath, { role: 'broker' })).status, 200);
+    assert.equal((await get(urlPath, { role: 'admin' })).status, 200);
   });
 
   test('a rejected role does not use up the driver rate limit or reach the provider', async () => {

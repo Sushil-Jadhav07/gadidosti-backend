@@ -6,7 +6,7 @@ const path = require('node:path');
 const logisticsRoutes = require('../../src/routes/logistics.routes');
 const logisticsSearchRateLimit = require('../../src/middleware/logisticsSearchRateLimit.middleware');
 const mechanicSearchRateLimit = require('../../src/middleware/mechanicSearchRateLimit.middleware');
-const { authenticate, authorize } = require('../../src/middleware/auth.middleware');
+const { authenticate, authorize, requireAdminPage } = require('../../src/middleware/auth.middleware');
 const validate = require('../../src/middleware/validate.middleware');
 const { listNearbyLogistics } = require('../../src/controllers/logistics.controller');
 
@@ -66,10 +66,10 @@ describe('route registration', () => {
     assert.deepEqual(Object.keys(route.methods).filter((m) => route.methods[m]), ['get']);
   });
 
-  test('runs authenticate, the driver role check, the rate limiter, validation and then the controller', () => {
+  test('runs authenticate, the role check, the admin-page gate, the rate limiter, validation and then the controller', () => {
     const handlers = nearbyRoute().stack.map((layer) => layer.handle);
     assert.equal(handlers[0], authenticate, 'authenticate must run first');
-    assert.equal(handlers[2], logisticsSearchRateLimit, 'the rate limiter must come after auth');
+    assert.equal(handlers[3], logisticsSearchRateLimit, 'the rate limiter must come after auth/authorize/requireAdminPage');
     assert.equal(handlers[handlers.length - 2], validate, 'validate must run just before the controller');
     assert.equal(handlers[handlers.length - 1], listNearbyLogistics, 'the controller must be last');
   });
@@ -82,9 +82,12 @@ describe('route registration', () => {
   });
 });
 
-// broker was added so the broker side of gadidosti-broker-driver could call this same
-// endpoint for its own "Goods Transport / Logistics Discovery" page.
-const ALLOWED_ROLES = ['driver', 'broker'];
+// admin/staff were added so the admin dashboard's own Logistics Discovery page could call this
+// same endpoint. There was a broker-side page too, briefly — it was removed in favor of this
+// one admin-only page, so broker is no longer in this list. staff is further gated by
+// requireAdminPage('logistics_discovery') right after this layer (see the 'admin page gate'
+// describe block below).
+const ALLOWED_ROLES = ['driver', 'admin', 'staff'];
 
 describe('authentication and role authorization', () => {
   const roleCheck = () => nearbyRoute().stack[1].handle;
@@ -102,7 +105,7 @@ describe('authentication and role authorization', () => {
     assert.equal(res.statusCode, 401);
   });
 
-  test('lets a driver or broker through', async () => {
+  test('lets driver, admin and staff through', async () => {
     for (const role of ALLOWED_ROLES) {
       const { passed } = await run(roleCheck(), mockReq({ id: `u-${role}`, role }));
       assert.equal(passed, true, `${role} must be allowed`);
@@ -114,16 +117,50 @@ describe('authentication and role authorization', () => {
       const { passed, res } = await run(roleCheck(), mockReq({ id: `u-${role}`, role }));
       assert.equal(passed, false, `${role} must not be allowed`);
       assert.equal(res.statusCode, 403, `${role} should get 403`);
-      assert.deepEqual(res.body, { success: false, message: 'Access denied. Required role: driver or broker' });
+      assert.deepEqual(res.body, { success: false, message: 'Access denied. Required role: driver or admin or staff' });
     }
   });
 
-  test('behaves the same as authorize("driver", "broker")', async () => {
-    const reference = authorize('driver', 'broker');
+  test('behaves the same as authorize("driver", "admin", "staff")', async () => {
+    const reference = authorize('driver', 'admin', 'staff');
     for (const role of ALL_ROLES) {
       const wired = await run(roleCheck(), mockReq({ id: 'x', role }));
       const expected = await run(reference, mockReq({ id: 'x', role }));
       assert.equal(wired.passed, expected.passed, role);
+    }
+  });
+});
+
+describe('admin page gate (requireAdminPage)', () => {
+  // The gate as actually wired into the route (third handler), not a fresh copy.
+  const pageGate = () => nearbyRoute().stack[2].handle;
+
+  test('admin and driver pass through unconditionally — neither is page-permission-gated', async () => {
+    for (const role of ['admin', 'driver']) {
+      const { passed } = await run(pageGate(), mockReq({ id: `u-${role}`, role, page_permissions: [] }));
+      assert.equal(passed, true, `${role} must not be blocked by the page gate`);
+    }
+  });
+
+  test('staff without the "logistics_discovery" page permission is rejected with 403', async () => {
+    const { passed, res } = await run(pageGate(), mockReq({ id: 'u-staff', role: 'staff', page_permissions: [] }));
+    assert.equal(passed, false);
+    assert.equal(res.statusCode, 403);
+    assert.equal(res.body.success, false);
+  });
+
+  test('staff with the "logistics_discovery" page permission is let through', async () => {
+    const { passed } = await run(pageGate(), mockReq({ id: 'u-staff', role: 'staff', page_permissions: ['logistics_discovery'] }));
+    assert.equal(passed, true);
+  });
+
+  test('behaves the same as requireAdminPage("logistics_discovery")', async () => {
+    const reference = requireAdminPage('logistics_discovery');
+    for (const grants of [[], ['logistics_discovery'], ['other_page']]) {
+      const req = mockReq({ id: 'x', role: 'staff', page_permissions: grants });
+      const wired = await run(pageGate(), { ...req });
+      const expected = await run(reference, { ...req });
+      assert.equal(wired.passed, expected.passed, JSON.stringify(grants));
     }
   });
 });
