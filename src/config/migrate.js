@@ -1942,6 +1942,41 @@ const runMigrations = async (client) => {
       );
     `);
 
+    // ── GPS TRACKING P2/P3: announcements, GPS expiry, immobilize commands ──
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS announcements (
+        id          UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        title       VARCHAR(150) NOT NULL,
+        body        TEXT NOT NULL,
+        created_by  UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at  TIMESTAMPTZ DEFAULT NOW()
+      );
+
+      -- Per-truck (trucks.gps_device_imei is already a 1:1 link to the device) — admin-set,
+      -- since no vendor/subscription table exists for this (confirmed — entirely new).
+      ALTER TABLE trucks ADD COLUMN IF NOT EXISTS gps_expiry_date DATE;
+
+      -- Immobilize is safety-critical and, per the GPS API spec, cuts/restores the engine
+      -- through the device relay — but BoltTrackingProvider only ever calls the vendor's
+      -- read-only Pull API (getAllDevices/getDeviceByName/getDeviceByImei); no command/relay
+      -- endpoint is integrated, and none is documented anywhere in this codebase. This table
+      -- and its endpoints exist so the request/audit/history shape is ready, but every command
+      -- is recorded status='failed' with a clear reason until a real vendor command API is
+      -- wired in — never a false 'sent'/'confirmed' that could make someone believe a truck's
+      -- engine was actually cut when it wasn't.
+      CREATE TABLE IF NOT EXISTS gps_immobilize_commands (
+        id            UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        device_imei   TEXT NOT NULL,
+        action        TEXT NOT NULL,
+        status        TEXT NOT NULL DEFAULT 'failed',
+        note          TEXT,
+        sent_by       UUID REFERENCES users(id) ON DELETE SET NULL,
+        sent_at       TIMESTAMPTZ DEFAULT NOW(),
+        confirmed_at  TIMESTAMPTZ
+      );
+      CREATE INDEX IF NOT EXISTS idx_gps_immobilize_imei ON gps_immobilize_commands(device_imei, sent_at DESC);
+    `);
+
     console.log('✅ Migrations complete!');
   } catch (err) {
     console.error('❌ Migration failed:', err.message);

@@ -50,6 +50,14 @@ class UserModel {
     return result.rows[0] || null;
   }
 
+  // Authenticated change-password (POST /api/auth/change-password) — findById deliberately
+  // never returns password_hash (every response built off it is sent straight back to the
+  // client), so this is its own narrow lookup, used nowhere else.
+  static async findByIdWithPassword(id) {
+    const result = await pool.query(`SELECT id, password_hash FROM users WHERE id = $1`, [id]);
+    return result.rows[0] || null;
+  }
+
   // Stamped with NOW() by a force-logout (admin's own, or a broker's on their driver) — see
   // auth.middleware.js's authenticate, which rejects any access token issued before this,
   // forcing a fresh login immediately instead of waiting out the token's own ~7-day expiry.

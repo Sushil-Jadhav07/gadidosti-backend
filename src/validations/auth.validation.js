@@ -60,6 +60,14 @@ const resetPasswordValidation = [];
 const refreshTokenValidation = [];
 const updateProfileValidation = [];
 const changePasswordValidation = [];
+
+// POST /api/auth/change-password — the GPS owner app's own contract (old_password/new_password,
+// distinct from user.routes.js's PATCH /api/users/change-password, which other apps already use
+// with current_password and no token refresh — left untouched, this is a separate endpoint).
+const authChangePasswordValidation = [
+  body('old_password').notEmpty().withMessage('old_password is required'),
+  body('new_password').isLength({ min: 6 }).withMessage('new_password must be at least 6 characters'),
+];
 const googleSignInValidation = [];
 const updateUserStatusValidation = [];
 
@@ -87,6 +95,7 @@ module.exports = {
   refreshTokenValidation,
   updateProfileValidation,
   changePasswordValidation,
+  authChangePasswordValidation,
   googleSignInValidation,
   updateUserStatusValidation,
   updateUserPagePermissionsValidation,

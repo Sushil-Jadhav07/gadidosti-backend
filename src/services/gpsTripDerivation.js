@@ -167,4 +167,108 @@ const deriveTripsAndStops = (positions, alerts = [], { tripBreakSec = DEFAULT_TR
   };
 };
 
-module.exports = { deriveTripsAndStops, findStops, IDLE_SPEED_KMPH, MIN_STOP_SEC, DEFAULT_TRIP_BREAK_SEC };
+// Flat, whole-range summary (no trip segmentation) — Travel Summary and Distance Report want
+// one row per vehicle per day/range, not per-trip. stopSec distinguishes "parked, engine off"
+// from idleSec ("engine on, not moving" — e.g. idling in traffic); inactiveSec is whatever's
+// left over against the REQUESTED range bounds (from/to), not just the gaps between points —
+// catches both real signal gaps and the time before the first/after the last point reported.
+const aggregatePositions = (positions, from, to, { idleSpeedKmph = IDLE_SPEED_KMPH } = {}) => {
+  if (!positions.length) {
+    return {
+      km: 0, runningSec: 0, idleSec: 0, stopSec: 0, inactiveSec: Math.max(0, Math.round((to - from) / 1000)),
+      startOdometerKm: null, endOdometerKm: null,
+      startLatitude: null, startLongitude: null, endLatitude: null, endLongitude: null,
+      avgSpeed: 0, maxSpeed: 0,
+    };
+  }
+  let km = 0, runningSec = 0, idleSec = 0, stopSec = 0, maxSpeed = 0, speedSum = 0, speedCount = 0;
+  let prevOdo = positions[0].odometer_km != null ? Number(positions[0].odometer_km) : null;
+
+  for (let i = 1; i < positions.length; i++) {
+    const prev = positions[i - 1];
+    const cur = positions[i];
+    const dtSec = (new Date(cur.recorded_at) - new Date(prev.recorded_at)) / 1000;
+    if (dtSec <= 0 || dtSec >= MAX_GAP_SEC) continue;
+    const speed = Number(cur.speed) || 0;
+    if (speed > idleSpeedKmph) runningSec += dtSec;
+    else if (cur.ignition) idleSec += dtSec;
+    else stopSec += dtSec;
+    maxSpeed = Math.max(maxSpeed, speed);
+    speedSum += speed;
+    speedCount += 1;
+
+    const curOdo = cur.odometer_km != null ? Number(cur.odometer_km) : null;
+    if (curOdo != null && prevOdo != null && curOdo >= prevOdo) {
+      km += curOdo - prevOdo;
+    } else if (cur.latitude != null && prev.latitude != null) {
+      km += haversineKm(Number(prev.latitude), Number(prev.longitude), Number(cur.latitude), Number(cur.longitude));
+    }
+    if (curOdo != null) prevOdo = curOdo;
+  }
+
+  const accountedSec = runningSec + idleSec + stopSec;
+  const rangeSec = Math.max(0, (to.getTime() - from.getTime()) / 1000);
+  const inactiveSec = Math.max(0, rangeSec - accountedSec);
+
+  const first = positions[0];
+  const last = positions[positions.length - 1];
+  return {
+    km: Math.round(km * 10) / 10,
+    runningSec: Math.round(runningSec),
+    idleSec: Math.round(idleSec),
+    stopSec: Math.round(stopSec),
+    inactiveSec: Math.round(inactiveSec),
+    startOdometerKm: first.odometer_km != null ? Number(first.odometer_km) : null,
+    endOdometerKm: last.odometer_km != null ? Number(last.odometer_km) : null,
+    startLatitude: first.latitude != null ? Number(first.latitude) : null,
+    startLongitude: first.longitude != null ? Number(first.longitude) : null,
+    endLatitude: last.latitude != null ? Number(last.latitude) : null,
+    endLongitude: last.longitude != null ? Number(last.longitude) : null,
+    avgSpeed: speedCount ? Math.round(speedSum / speedCount) : 0,
+    maxSpeed: Math.round(maxSpeed),
+  };
+};
+
+// Port Report (#8-9 in the GPS API spec) — "ports" are the device's input sensors (IGN, AC,
+// Power, GPS, Door, Seatbelt); gps_position_history only ever captures `ignition` and
+// `external_power` (confirmed live — the vendor sample had no AC/Door/Seatbelt/GPS-port fields
+// at all, and the spec's own open questions list asks which ports each device model actually
+// reports), so this only derives IGN/Power events — every other port type returns no events,
+// not fabricated ones. Segments a boolean field into continuous on/off runs over time.
+const derivePortEvents = (positions, field) => {
+  if (!positions.length) return [];
+  const events = [];
+  let state = !!positions[0][field];
+  let segStart = positions[0];
+  for (let i = 1; i < positions.length; i++) {
+    const val = !!positions[i][field];
+    if (val !== state) {
+      const segEnd = positions[i - 1];
+      events.push({
+        on: state, from: segStart.recorded_at, to: segEnd.recorded_at,
+        durationSec: Math.round((new Date(segEnd.recorded_at) - new Date(segStart.recorded_at)) / 1000),
+        fromLatitude: segStart.latitude != null ? Number(segStart.latitude) : null,
+        fromLongitude: segStart.longitude != null ? Number(segStart.longitude) : null,
+        toLatitude: segEnd.latitude != null ? Number(segEnd.latitude) : null,
+        toLongitude: segEnd.longitude != null ? Number(segEnd.longitude) : null,
+      });
+      state = val;
+      segStart = positions[i];
+    }
+  }
+  const last = positions[positions.length - 1];
+  events.push({
+    on: state, from: segStart.recorded_at, to: last.recorded_at,
+    durationSec: Math.round((new Date(last.recorded_at) - new Date(segStart.recorded_at)) / 1000),
+    fromLatitude: segStart.latitude != null ? Number(segStart.latitude) : null,
+    fromLongitude: segStart.longitude != null ? Number(segStart.longitude) : null,
+    toLatitude: last.latitude != null ? Number(last.latitude) : null,
+    toLongitude: last.longitude != null ? Number(last.longitude) : null,
+  });
+  return events;
+};
+
+module.exports = {
+  deriveTripsAndStops, findStops, aggregatePositions, derivePortEvents,
+  IDLE_SPEED_KMPH, MIN_STOP_SEC, DEFAULT_TRIP_BREAK_SEC,
+};

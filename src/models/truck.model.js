@@ -86,10 +86,22 @@ class TruckModel {
   static async findByGpsImei(imei) {
     if (!imei) return null;
     const result = await pool.query(
-      `SELECT t.id, t.registration, t.driver_id, d.name AS driver_name, d.phone AS driver_phone
-       FROM trucks t LEFT JOIN users d ON d.id = t.driver_id
+      `SELECT t.id, t.registration, t.driver_id, t.gps_expiry_date,
+              d.name AS driver_name, d.phone AS driver_phone,
+              b.company_name AS company_name
+       FROM trucks t
+       LEFT JOIN users d ON d.id = t.driver_id
+       LEFT JOIN users b ON b.id = t.broker_id
        WHERE t.gps_device_imei = $1`,
       [imei]
+    );
+    return result.rows[0] || null;
+  }
+
+  static async setGpsExpiry(id, expiryDate) {
+    const result = await pool.query(
+      `UPDATE trucks SET gps_expiry_date = $1, updated_at = NOW() WHERE id = $2 RETURNING id, registration, gps_expiry_date`,
+      [expiryDate, id]
     );
     return result.rows[0] || null;
   }

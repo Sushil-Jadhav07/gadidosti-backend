@@ -365,6 +365,18 @@ router.post('/users/device-token', authenticate, deviceTokenValidation, validate
  */
 router.delete('/users/device-token', authenticate, unregisterDeviceTokenValidation, validate, unregisterDeviceToken);
 
+// ─── /api/users/devices — GPS owner app's own naming for the same thing above ─────────────────
+// The GPS API spec asks for POST /api/users/devices with `fcm_token`/`platform`, and a matching
+// DELETE — functionally identical to device-token above (same DeviceTokenModel, same
+// FirebasePushProvider, already fully working for every role). Rather than duplicate the
+// controller/model logic, this just remaps `fcm_token` -> `token` and reuses it as-is.
+const remapFcmToken = (req, res, next) => {
+  if (req.body?.fcm_token && !req.body.token) req.body.token = req.body.fcm_token;
+  next();
+};
+router.post('/users/devices', authenticate, remapFcmToken, deviceTokenValidation, validate, registerDeviceToken);
+router.delete('/users/devices', authenticate, remapFcmToken, unregisterDeviceTokenValidation, validate, unregisterDeviceToken);
+
 // ─── Admin — user management ──────────────────────────────────────────────────
 
 /**

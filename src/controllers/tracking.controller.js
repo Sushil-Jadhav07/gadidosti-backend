@@ -4,9 +4,10 @@ const TruckModel = require('../models/truck.model');
 const GpsOwnerDeviceModel = require('../models/gpsOwnerDevice.model');
 const GpsPositionHistoryModel = require('../models/gpsPositionHistory.model');
 const GpsAlertModel = require('../models/gpsAlert.model');
+const GpsImmobilizeCommandModel = require('../models/gpsImmobilizeCommand.model');
 const AuditLogModel = require('../models/auditLog.model');
 const { getCachedAddress } = require('../services/addressCache');
-const { deriveTripsAndStops } = require('../services/gpsTripDerivation');
+const { deriveTripsAndStops, aggregatePositions, derivePortEvents } = require('../services/gpsTripDerivation');
 const { successResponse, errorResponse } = require('../utils/response');
 const logger = require('../utils/logger');
 
@@ -55,9 +56,10 @@ const withLinkedTruck = async (device) => {
   if (!device?.deviceImei) return device;
   try {
     const truck = await TruckModel.findByGpsImei(device.deviceImei);
-    const [address, odometerRange] = await Promise.all([
+    const [address, odometerRange, immobilized] = await Promise.all([
       getCachedAddress(device.latitude, device.longitude),
       GpsPositionHistoryModel.findFirstAndLastOdometerSince(device.deviceImei, istDayStart()),
+      GpsImmobilizeCommandModel.isImmobilized(device.deviceImei),
     ]);
     const todayKm = (odometerRange?.first_odometer != null && odometerRange?.last_odometer != null)
       ? Math.max(0, Math.round((Number(odometerRange.last_odometer) - Number(odometerRange.first_odometer)) * 10) / 10)
@@ -77,6 +79,7 @@ const withLinkedTruck = async (device) => {
       todayKm,
       fuelPct,
       address,
+      immobilized,
       driver: truck?.driver_id ? { name: truck.driver_name || null, phone: truck.driver_phone || null } : null,
     };
   } catch (err) {
@@ -419,7 +422,310 @@ const getDeviceHistory = async (req, res, next) => {
   }
 };
 
+// Splits [from, to) into IST calendar-day buckets — Travel Summary/Distance Report's per-day
+// breakdown both walk these.
+const istDateStr = (d) => new Date(d.getTime() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+const istDayRanges = (from, to) => {
+  const ranges = [];
+  let cursor = istDayStart(from);
+  while (cursor < to) {
+    const next = new Date(cursor.getTime() + 24 * 3600 * 1000);
+    const end = next < to ? next : to;
+    ranges.push({ date: istDateStr(cursor), start: cursor < from ? from : cursor, end });
+    cursor = next;
+  }
+  return ranges;
+};
+
+const buildTravelRow = async (imei, from, to) => {
+  const [positions, truck, alerts] = await Promise.all([
+    GpsPositionHistoryModel.findByImeiInRange(imei, from, to),
+    TruckModel.findByGpsImei(imei),
+    GpsAlertModel.findByImeiInRange(imei, from, to),
+  ]);
+  const agg = aggregatePositions(positions, from, to);
+  const [startAddr, endAddr] = await Promise.all([
+    getCachedAddress(agg.startLatitude, agg.startLongitude),
+    getCachedAddress(agg.endLatitude, agg.endLongitude),
+  ]);
+  return {
+    imei,
+    truckRegistration: truck?.registration || null,
+    company: truck?.company_name || null,
+    km: agg.km,
+    running_sec: agg.runningSec, idle_sec: agg.idleSec, stop_sec: agg.stopSec, inactive_sec: agg.inactiveSec,
+    start_odometer: agg.startOdometerKm, end_odometer: agg.endOdometerKm,
+    start_location: { address: startAddr, lat: agg.startLatitude, lng: agg.startLongitude },
+    end_location: { address: endAddr, lat: agg.endLatitude, lng: agg.endLongitude },
+    avg_speed: agg.avgSpeed, max_speed: agg.maxSpeed,
+    alerts: alerts.length,
+  };
+};
+
+// ─── GET /api/tracking/reports/travel ─────────────────────────────────────────
+const getTravelSummary = async (req, res, next) => {
+  try {
+    const { from, to } = parseDateRange(req);
+    const imeis = await listAllowedImeis(req);
+    const report = await Promise.all(imeis.map((imei) => buildTravelRow(imei, from, to)));
+    return successResponse(res, 200, 'Travel summary fetched', { report });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/tracking/reports/travel/:imei/days ──────────────────────────────
+const getTravelSummaryDays = async (req, res, next) => {
+  try {
+    const { imei } = req.params;
+    const allowedImeis = await getAllowedImeis(req);
+    if (allowedImeis && !allowedImeis.has(imei)) return errorResponse(res, 404, 'Device not found');
+    const { from, to } = parseDateRange(req);
+    const days = await Promise.all(istDayRanges(from, to).map(async (r) => ({
+      date: r.date, ...(await buildTravelRow(imei, r.start, r.end)),
+    })));
+    return successResponse(res, 200, 'Travel summary fetched', { days });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/tracking/reports/stoppage ───────────────────────────────────────
+const getStoppageSummary = async (req, res, next) => {
+  try {
+    const { from, to } = parseDateRange(req);
+    const imeis = await listAllowedImeis(req);
+    const report = await Promise.all(imeis.map(async (imei) => {
+      const [positions, truck] = await Promise.all([
+        GpsPositionHistoryModel.findByImeiInRange(imei, from, to),
+        TruckModel.findByGpsImei(imei),
+      ]);
+      const { stops } = deriveTripsAndStops(positions, []);
+      const agg = aggregatePositions(positions, from, to);
+      return {
+        imei, truckRegistration: truck?.registration || null, company: truck?.company_name || null,
+        total_stops: stops.length,
+        stop_sec: stops.reduce((s, st) => s + st.durationSec, 0),
+        running_sec: agg.runningSec, idle_sec: agg.idleSec,
+        km: agg.km, avg_speed: agg.avgSpeed, max_speed: agg.maxSpeed,
+      };
+    }));
+    return successResponse(res, 200, 'Stoppage report fetched', { report });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/tracking/reports/stoppage/:imei ─────────────────────────────────
+// Index 0 is the range's own starting point (per the spec), 1 onward are the actual numbered
+// stops from gpsTripDerivation's findStops (reused — same definition Playback uses).
+const getStoppageForDevice = async (req, res, next) => {
+  try {
+    const { imei } = req.params;
+    const allowedImeis = await getAllowedImeis(req);
+    if (allowedImeis && !allowedImeis.has(imei)) return errorResponse(res, 404, 'Device not found');
+    const { from, to } = parseDateRange(req);
+    const positions = await GpsPositionHistoryModel.findByImeiInRange(imei, from, to);
+    const { stops } = deriveTripsAndStops(positions, []);
+
+    const withLocations = await Promise.all(stops.map(async (s) => ({
+      index: s.index,
+      location: { address: await getCachedAddress(s.latitude, s.longitude), lat: s.latitude, lng: s.longitude },
+      arrival: s.arrival, departure: s.departure,
+      duration_sec: s.durationSec, km: s.km, running_sec: s.runningSec,
+      alerts: 0,
+    })));
+
+    const startRow = positions[0];
+    const startEntry = startRow ? {
+      index: 0,
+      location: { address: await getCachedAddress(startRow.latitude, startRow.longitude), lat: startRow.latitude != null ? Number(startRow.latitude) : null, lng: startRow.longitude != null ? Number(startRow.longitude) : null },
+      arrival: startRow.recorded_at, departure: startRow.recorded_at, duration_sec: 0, km: 0, running_sec: 0, alerts: 0,
+    } : null;
+
+    return successResponse(res, 200, 'Stops fetched', { stops: startEntry ? [startEntry, ...withLocations] : withLocations });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/tracking/reports/distance ───────────────────────────────────────
+const getDistanceReport = async (req, res, next) => {
+  try {
+    const { from, to } = parseDateRange(req);
+    const imeis = await listAllowedImeis(req);
+    const report = await Promise.all(imeis.map(async (imei) => {
+      const [truck, days] = await Promise.all([
+        TruckModel.findByGpsImei(imei),
+        Promise.all(istDayRanges(from, to).map(async (r) => {
+          const positions = await GpsPositionHistoryModel.findByImeiInRange(imei, r.start, r.end);
+          const agg = aggregatePositions(positions, r.start, r.end);
+          return { date: r.date, km: agg.km };
+        })),
+      ]);
+      return { imei, truckRegistration: truck?.registration || null, km: Math.round(days.reduce((s, d) => s + d.km, 0) * 10) / 10, days };
+    }));
+    return successResponse(res, 200, 'Distance report fetched', { report });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// IGN -> ignition, Power -> external_power — the only two ports gps_position_history actually
+// captures (see derivePortEvents in gpsTripDerivation.js for why AC/Door/Seatbelt/GPS aren't
+// here — known gap, not fabricated).
+const PORT_FIELDS = { IGN: 'ignition', Power: 'external_power' };
+
+// ─── GET /api/tracking/reports/ports ──────────────────────────────────────────
+const getPortReport = async (req, res, next) => {
+  try {
+    const dateStr = req.query.date;
+    const dayStart = dateStr ? new Date(`${dateStr}T00:00:00+05:30`) : istDayStart();
+    if (Number.isNaN(dayStart.getTime())) return errorResponse(res, 422, 'Invalid date — expected YYYY-MM-DD');
+    const dayEnd = new Date(dayStart.getTime() + 24 * 3600 * 1000);
+
+    const imeis = await listAllowedImeis(req);
+    const report = await Promise.all(imeis.map(async (imei) => {
+      const [positions, truck] = await Promise.all([
+        GpsPositionHistoryModel.findByImeiInRange(imei, dayStart, dayEnd),
+        TruckModel.findByGpsImei(imei),
+      ]);
+      const ports = Object.entries(PORT_FIELDS).map(([portName, field]) => {
+        const events = derivePortEvents(positions, field);
+        const on = events.filter((e) => e.on);
+        const off = events.filter((e) => !e.on);
+        return {
+          port: portName,
+          on_count: on.length, on_sec: on.reduce((s, e) => s + e.durationSec, 0),
+          off_count: off.length, off_sec: off.reduce((s, e) => s + e.durationSec, 0),
+        };
+      });
+      return { imei, truckRegistration: truck?.registration || null, ports };
+    }));
+    return successResponse(res, 200, 'Port report fetched', { report });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/tracking/reports/ports/:imei?date=&port= ────────────────────────
+const getPortEventsForDevice = async (req, res, next) => {
+  try {
+    const { imei } = req.params;
+    const allowedImeis = await getAllowedImeis(req);
+    if (allowedImeis && !allowedImeis.has(imei)) return errorResponse(res, 404, 'Device not found');
+
+    const port = req.query.port;
+    const field = PORT_FIELDS[port];
+    if (!field) return errorResponse(res, 422, `port must be one of: ${Object.keys(PORT_FIELDS).join(', ')} (AC/Door/Seatbelt/GPS aren't reported by the vendor on this account)`);
+
+    const dateStr = req.query.date;
+    const dayStart = dateStr ? new Date(`${dateStr}T00:00:00+05:30`) : istDayStart();
+    if (Number.isNaN(dayStart.getTime())) return errorResponse(res, 422, 'Invalid date — expected YYYY-MM-DD');
+    const dayEnd = new Date(dayStart.getTime() + 24 * 3600 * 1000);
+
+    const positions = await GpsPositionHistoryModel.findByImeiInRange(imei, dayStart, dayEnd);
+    const events = derivePortEvents(positions, field);
+    const withLocations = await Promise.all(events.map(async (e) => ({
+      on: e.on, from: e.from, to: e.to, duration_sec: e.durationSec,
+      from_location: { address: await getCachedAddress(e.fromLatitude, e.fromLongitude), lat: e.fromLatitude, lng: e.fromLongitude },
+      to_location: { address: await getCachedAddress(e.toLatitude, e.toLongitude), lat: e.toLatitude, lng: e.toLongitude },
+    })));
+    return successResponse(res, 200, 'Port events fetched', { events: withLocations });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/tracking/expiry ──────────────────────────────────────────────────
+const getExpiry = async (req, res, next) => {
+  try {
+    const imeis = await listAllowedImeis(req);
+    const expiry = await Promise.all(imeis.map(async (imei) => {
+      const truck = await TruckModel.findByGpsImei(imei);
+      const expiresAt = truck?.gps_expiry_date || null;
+      let status = 'inactive'; // no expiry date on file at all
+      if (expiresAt) {
+        const daysLeft = (new Date(expiresAt).getTime() - Date.now()) / (24 * 3600 * 1000);
+        status = daysLeft < 0 ? 'expired' : daysLeft <= 30 ? 'soon_expired' : 'active';
+      }
+      return { imei, truckRegistration: truck?.registration || null, expires_at: expiresAt, status };
+    }));
+    return successResponse(res, 200, 'Expiry fetched', { expiry });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── PATCH /api/admin/tracking/devices/:imei/expiry ───────────────────────────
+// Admin-only — no vendor/subscription table exists for this (confirmed, entirely new), so
+// there's nothing to default it from; admin sets it by hand per device.
+const setDeviceExpiry = async (req, res, next) => {
+  try {
+    const { imei } = req.params;
+    const { expires_at } = req.body;
+    if (!expires_at || Number.isNaN(new Date(expires_at).getTime())) return errorResponse(res, 422, 'expires_at must be a valid date');
+
+    const truck = await TruckModel.findByGpsImei(imei);
+    if (!truck) return errorResponse(res, 404, 'No truck is linked to this device');
+    const updated = await TruckModel.setGpsExpiry(truck.id, expires_at);
+
+    await AuditLogModel.log({ userId: req.user.id, action: 'GPS_EXPIRY_SET', entity: 'trucks', entityId: truck.id, meta: { imei, expires_at }, ipAddress: req.ip });
+    return successResponse(res, 200, 'Expiry updated', { imei, truckRegistration: updated.registration, expires_at: updated.gps_expiry_date });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── POST /api/tracking/devices/:imei/immobilize ──────────────────────────────
+// Admin/staff only (safety-critical, and the only roles with the full fleet in view). No
+// vendor command/relay API is integrated — see the migration comment and
+// GpsImmobilizeCommandModel — so this is deliberately NOT a success response; the request is
+// logged and the caller is told plainly that nothing was actually sent to the truck.
+const requestImmobilize = async (req, res, next) => {
+  try {
+    const { imei } = req.params;
+    const { action } = req.body;
+    if (!['on', 'off'].includes(action)) return errorResponse(res, 422, 'action must be "on" or "off"');
+
+    const command = await GpsImmobilizeCommandModel.create({
+      deviceImei: imei, action, status: 'failed',
+      note: 'Vendor command/relay API is not yet integrated — this request was not sent to the device.',
+      sentBy: req.user.id,
+    });
+    await AuditLogModel.log({ userId: req.user.id, action: 'GPS_IMMOBILIZE_REQUESTED', entity: 'gps_immobilize_commands', entityId: command.id, meta: { imei, requested_action: action }, ipAddress: req.ip });
+    logger.warn(`Immobilize requested for ${imei} (${action}) by ${req.user.id} — NOT sent, no vendor command API integrated yet`);
+
+    return errorResponse(res, 501, "Immobilize isn't connected to the GPS vendor yet — this truck's engine was NOT affected.", {
+      command_id: command.id, status: 'failed', sent_at: command.sent_at,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/tracking/devices/:imei/immobilize/history ───────────────────────
+const getImmobilizeHistory = async (req, res, next) => {
+  try {
+    const { imei } = req.params;
+    const allowedImeis = await getAllowedImeis(req);
+    if (allowedImeis && !allowedImeis.has(imei)) return errorResponse(res, 404, 'Device not found');
+    const rows = await GpsImmobilizeCommandModel.findByImei(imei);
+    return successResponse(res, 200, 'Immobilize history fetched', {
+      history: rows.map((r) => ({
+        command_id: r.id, action: r.action, status: r.status, by: r.sent_by_name || null,
+        sent_at: r.sent_at, confirmed_at: r.confirmed_at, note: r.note,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   listDevices, getDeviceByName, getDeviceByImei, linkDeviceToTruck,
   getTripReportSummary, getTripReportForDevice, getAlerts, getDeviceHistory,
+  getTravelSummary, getTravelSummaryDays, getStoppageSummary, getStoppageForDevice, getDistanceReport,
+  getPortReport, getPortEventsForDevice, getExpiry, setDeviceExpiry,
+  requestImmobilize, getImmobilizeHistory,
 };

@@ -467,6 +467,44 @@ const resetPassword = async (req, res, next) => {
   }
 };
 
+// ─── POST /api/auth/change-password ───────────────────────────────────────────
+// Authenticated (any role, including gps_owner — the GPS API spec's own request for this).
+// Deliberately the simpler of the spec's two allowed behaviors ("or returns new tokens") rather
+// than force-logging-out other devices via sessions_valid_after — that column rejects any
+// token issued before the stamp (auth.middleware.js), which would also invalidate the very
+// session making this request.
+const changePassword = async (req, res, next) => {
+  try {
+    const { old_password, new_password } = req.body;
+    if (!old_password || !new_password) return errorResponse(res, 400, 'old_password and new_password are required');
+    if (String(new_password).length < 6) return errorResponse(res, 400, 'New password must be at least 6 characters');
+
+    const user = await UserModel.findByIdWithPassword(req.user.id);
+    if (!user?.password_hash) return errorResponse(res, 400, 'This account has no password set — use "Forgot password" instead');
+
+    const isValid = await bcrypt.compare(old_password, user.password_hash);
+    if (!isValid) return errorResponse(res, 400, 'Current password is incorrect');
+
+    const passwordHash = await bcrypt.hash(new_password, 12);
+    await UserModel.updatePassword(user.id, passwordHash);
+
+    const tokenPayload = { id: req.user.id, role: req.user.role, phone: req.user.phone };
+    const accessToken = generateAccessToken(tokenPayload);
+    const refreshToken = generateRefreshToken(tokenPayload);
+    await RefreshTokenModel.create({
+      userId: req.user.id, tokenHash: hashToken(refreshToken),
+      userAgent: req.headers['user-agent'], ipAddress: req.ip,
+    });
+
+    await AuditLogModel.log({ userId: req.user.id, action: 'PASSWORD_CHANGED', entity: 'users', entityId: req.user.id, ipAddress: req.ip });
+    logger.info(`Password changed for user ${req.user.id}`);
+
+    return successResponse(res, 200, 'Password changed successfully', { accessToken, refreshToken });
+  } catch (err) {
+    next(err);
+  }
+};
+
 // ─── POST /api/auth/refresh-token ─────────────────────────────────────────────
 const refreshToken = async (req, res, next) => {
   try {
@@ -725,4 +763,4 @@ const getMe = async (req, res) => {
   return successResponse(res, 200, 'Current user fetched', { user: req.user });
 };
 
-module.exports = { register, registerDriverWithTruck, registerAdmin, login, googleSignIn, firebasePhoneLogin, sendOtp, verifyOtp, refreshToken, logout, forgotPassword, resetPassword, getMe };
+module.exports = { register, registerDriverWithTruck, registerAdmin, login, googleSignIn, firebasePhoneLogin, sendOtp, verifyOtp, refreshToken, logout, forgotPassword, resetPassword, changePassword, getMe };

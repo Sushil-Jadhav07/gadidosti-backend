@@ -15,6 +15,7 @@ const {
   logout,
   forgotPassword,
   resetPassword,
+  changePassword,
   getMe,
 } = require('../controllers/auth.controller');
 const { authenticate, authorize } = require('../middleware/auth.middleware');
@@ -30,6 +31,7 @@ const {
   refreshTokenValidation,
   forgotPasswordValidation,
   resetPasswordValidation,
+  authChangePasswordValidation,
 } = require('../validations/auth.validation');
 
 // Keyed by IP + the account identifier being acted on (email/phone), not IP alone — a single
@@ -716,6 +718,42 @@ router.post('/forgot-password', otpLimiter, forgotPasswordValidation, validate, 
  *               $ref: '#/components/schemas/ErrorResponse'
  */
 router.post('/reset-password', otpLimiter, resetPasswordValidation, validate, resetPassword);
+
+/**
+ * @swagger
+ * /api/auth/change-password:
+ *   post:
+ *     tags: [Auth]
+ *     summary: Change password while logged in (old_password + new_password) — GPS owner app's own contract
+ *     description: |
+ *       Distinct from PATCH /api/users/change-password (current_password, no token refresh,
+ *       already used elsewhere) — this one matches the GPS API spec exactly and returns a fresh
+ *       access/refresh token pair instead of force-logging out other devices.
+ *     security:
+ *       - BearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [old_password, new_password]
+ *             properties:
+ *               old_password: { type: string }
+ *               new_password: { type: string }
+ *     responses:
+ *       200:
+ *         description: Password changed successfully
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/SuccessResponse' }
+ *       400:
+ *         description: Current password is incorrect
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/ErrorResponse' }
+ */
+router.post('/change-password', authenticate, authChangePasswordValidation, validate, changePassword);
 
 // ─── TOKEN MANAGEMENT ────────────────────────────────────────────────────────
 

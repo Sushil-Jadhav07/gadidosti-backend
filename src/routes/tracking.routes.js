@@ -4,6 +4,9 @@ const router = express.Router();
 const {
   listDevices, getDeviceByName, getDeviceByImei, linkDeviceToTruck,
   getTripReportSummary, getTripReportForDevice, getAlerts, getDeviceHistory,
+  getTravelSummary, getTravelSummaryDays, getStoppageSummary, getStoppageForDevice, getDistanceReport,
+  getPortReport, getPortEventsForDevice, getExpiry, setDeviceExpiry,
+  requestImmobilize, getImmobilizeHistory,
 } = require('../controllers/tracking.controller');
 const { authenticate, authorize, requireAdminPage } = require('../middleware/auth.middleware');
 const { linkDeviceToTruckValidation } = require('../validations/tracking.validation');
@@ -252,5 +255,25 @@ router.get('/tracking/alerts', authenticate, authorize('admin', 'staff', 'gps_ow
  *             schema: { $ref: '#/components/schemas/ErrorResponse' }
  */
 router.get('/tracking/devices/:imei/history', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getDeviceHistory);
+
+// ─── Travel Summary, Stoppage Report, Distance Report (GPS owner app, P2) ─────────────────────
+router.get('/tracking/reports/travel', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getTravelSummary);
+router.get('/tracking/reports/travel/:imei/days', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getTravelSummaryDays);
+router.get('/tracking/reports/stoppage', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getStoppageSummary);
+router.get('/tracking/reports/stoppage/:imei', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getStoppageForDevice);
+router.get('/tracking/reports/distance', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getDistanceReport);
+
+// ─── Port Report (P3) — IGN/Power only, see getPortReport's own comment for why ───────────────
+router.get('/tracking/reports/ports', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getPortReport);
+router.get('/tracking/reports/ports/:imei', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getPortEventsForDevice);
+
+// ─── Expiry (P3) ────────────────────────────────────────────────────────────────────────────────
+router.get('/tracking/expiry', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getExpiry);
+router.patch('/admin/tracking/devices/:imei/expiry', authenticate, authorize('admin', 'staff'), requireAdminPage('tracking'), setDeviceExpiry);
+
+// ─── Immobilize (P3) — admin/staff only; NOT yet connected to a real vendor command API, see
+// requestImmobilize's own comment — every call returns 501, never a false success ──────────────
+router.post('/tracking/devices/:imei/immobilize', authenticate, authorize('admin', 'staff'), requireAdminPage('tracking'), requestImmobilize);
+router.get('/tracking/devices/:imei/immobilize/history', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getImmobilizeHistory);
 
 module.exports = router;
