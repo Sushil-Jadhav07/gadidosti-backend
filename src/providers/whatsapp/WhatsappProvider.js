@@ -12,6 +12,22 @@
  * @property {string} to
  * @property {string} body
  *
+ * @typedef {Object} SendButtonsParams
+ * @property {string} to
+ * @property {string} body
+ * @property {{id: string, title: string}[]} buttons - up to 3; title max 20 characters
+ *
+ * @typedef {Object} ListRow
+ * @property {string} id
+ * @property {string} title
+ * @property {string} [description]
+ *
+ * @typedef {Object} SendListParams
+ * @property {string} to
+ * @property {string} body
+ * @property {string} buttonText - the label on the button that opens the list
+ * @property {ListRow[]} rows - up to 10 total
+ *
  * @typedef {Object} SendResult
  * @property {boolean} success
  * @property {string} [messageId]
@@ -38,6 +54,24 @@ class WhatsappProvider {
    */
   async sendText(params) {
     throw new Error('WhatsappProvider.sendText not implemented');
+  }
+
+  /**
+   * Up to 3 tappable quick-reply buttons under a message — same 24-hour-window rule as sendText.
+   * @param {SendButtonsParams} params
+   * @returns {Promise<SendResult>}
+   */
+  async sendButtons(params) {
+    throw new Error('WhatsappProvider.sendButtons not implemented');
+  }
+
+  /**
+   * A tappable list of up to 10 options under a message — same 24-hour-window rule as sendText.
+   * @param {SendListParams} params
+   * @returns {Promise<SendResult>}
+   */
+  async sendList(params) {
+    throw new Error('WhatsappProvider.sendList not implemented');
   }
 }
 

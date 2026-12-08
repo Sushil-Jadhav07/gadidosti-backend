@@ -56,6 +56,35 @@ class MetaWhatsappProvider extends WhatsappProvider {
   async sendText({ to, body }) {
     return this._post({ to, type: 'text', text: { body } });
   }
+
+  async sendButtons({ to, body, buttons }) {
+    return this._post({
+      to,
+      type: 'interactive',
+      interactive: {
+        type: 'button',
+        body: { text: body },
+        action: {
+          buttons: (buttons || []).slice(0, 3).map((b) => ({ type: 'reply', reply: { id: b.id, title: b.title } })),
+        },
+      },
+    });
+  }
+
+  async sendList({ to, body, buttonText, rows }) {
+    return this._post({
+      to,
+      type: 'interactive',
+      interactive: {
+        type: 'list',
+        body: { text: body },
+        action: {
+          button: buttonText,
+          sections: [{ rows: (rows || []).slice(0, 10).map((r) => ({ id: r.id, title: r.title, description: r.description })) }],
+        },
+      },
+    });
+  }
 }
 
 module.exports = MetaWhatsappProvider;

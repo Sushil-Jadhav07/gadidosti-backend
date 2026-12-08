@@ -1863,6 +1863,26 @@ const runMigrations = async (client) => {
         AND NOT (config ? 'localMarkets');
     `);
 
+    // ── WHATSAPP BOOKING BOT ──
+    // Lets a customer in a geofence-blocked ("unserviceable") area complete a booking request by
+    // chatting with the WhatsApp number instead — no app login, no KYC (a deliberate, scoped
+    // exception for this one path only — see src/services/whatsappBookingBot.js). One row per
+    // phone number tracks where that sender is mid-conversation between separate, stateless
+    // webhook deliveries. `source` on bookings tags which ones came from here (defaults to 'app'
+    // for every existing/normal booking — zero behavior change elsewhere).
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS whatsapp_conversations (
+        id          UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        phone       TEXT NOT NULL UNIQUE,
+        step        TEXT NOT NULL DEFAULT 'awaiting_pickup',
+        data        JSONB NOT NULL DEFAULT '{}',
+        booking_id  UUID REFERENCES bookings(id),
+        created_at  TIMESTAMPTZ DEFAULT NOW(),
+        updated_at  TIMESTAMPTZ DEFAULT NOW()
+      );
+      ALTER TABLE bookings ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'app';
+    `);
+
     console.log('✅ Migrations complete!');
   } catch (err) {
     console.error('❌ Migration failed:', err.message);

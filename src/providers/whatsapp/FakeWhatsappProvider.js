@@ -13,6 +13,16 @@ class FakeWhatsappProvider extends WhatsappProvider {
     logger.info(`[FakeWhatsappProvider] Would send text to ${to}: "${body}"`);
     return { success: true, messageId: 'fake' };
   }
+
+  async sendButtons({ to, body, buttons }) {
+    logger.info(`[FakeWhatsappProvider] Would send to ${to}: "${body}" with buttons [${(buttons || []).map((b) => b.title).join(', ')}]`);
+    return { success: true, messageId: 'fake' };
+  }
+
+  async sendList({ to, body, buttonText, rows }) {
+    logger.info(`[FakeWhatsappProvider] Would send to ${to}: "${body}" with list "${buttonText}" [${(rows || []).map((r) => r.title).join(', ')}]`);
+    return { success: true, messageId: 'fake' };
+  }
 }
 
 module.exports = FakeWhatsappProvider;

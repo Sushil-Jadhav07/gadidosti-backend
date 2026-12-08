@@ -134,6 +134,9 @@ const projectBooking = (row, timeline, role) => {
     // toggleMaintenance. Shown as an additional banner/badge, never in place of the real status.
     underMaintenance: row.trip_under_maintenance || false,
     maintenanceSince: row.trip_maintenance_since || null,
+    // 'app' (every normal booking) or 'whatsapp' (the geofence-unserviceable fallback bot) — lets
+    // admin UI flag that this one skipped KYC/auto-matching on purpose and needs a phone call.
+    source: row.source || 'app',
     // Estimated delivery DATE — purely informational, distinct from expectedDeliveryHours/
     // slaOverage* above (the hour-precision SLA used for delay-charge billing). Sourced from
     // the pricing_breakdown JSONB snapshot taken at booking creation (see createBooking), so it

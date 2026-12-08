@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const logger = require('../utils/logger');
+const { handleIncomingMessage } = require('../services/whatsappBookingBot');
 
 // ─── GET /api/webhooks/whatsapp ──────────────────────────────────────────────
 // Meta's one-time verification handshake — run every time the Callback URL is (re)saved under
@@ -27,11 +28,10 @@ const verifyWhatsappWebhook = (req, res) => {
 // ─── POST /api/webhooks/whatsapp ─────────────────────────────────────────────
 // Every incoming message, status update (sent/delivered/read/failed) and a handful of other
 // account-level events land here, all under the same envelope shape (entry[] -> changes[] ->
-// value). Nothing is acted on yet — no auto-reply, no routing to a driver/broker/admin inbox —
-// this is deliberately just "receive it safely, verify it's really from Meta, and log it" so the
-// Callback URL can be verified and saved today. Building real behavior on top of specific event
-// types (e.g. replying to a customer, or notifying a driver) is separate, later work once it's
-// clear what GadiDost actually wants to DO with an incoming WhatsApp message.
+// value). Acks 200 FIRST, then hands off incoming messages to whatsappBookingBot.js
+// fire-and-forget — Meta expects a fast response and retries/escalates anything slower, and the
+// bot's own processing (DB reads/writes, outbound Cloud API calls to send the next prompt) is
+// exactly the kind of latency that would risk missing that window if awaited inline here.
 const receiveWhatsappWebhook = (req, res) => {
   const appSecret = process.env.WHATSAPP_APP_SECRET;
   const signature = req.headers['x-hub-signature-256'];
@@ -51,22 +51,22 @@ const receiveWhatsappWebhook = (req, res) => {
     logger.warn('WhatsApp webhook received but WHATSAPP_APP_SECRET is not set — signature not verified');
   }
 
+  // Ack immediately — everything below runs after the response has already gone out.
+  res.sendStatus(200);
+
   const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
   for (const entry of entries) {
     for (const change of entry.changes || []) {
       const value = change.value || {};
       (value.messages || []).forEach((m) => {
         logger.info(`WhatsApp message received from ${m.from} (type=${m.type}, id=${m.id})`);
+        handleIncomingMessage(m).catch((err) => logger.error(`whatsappBookingBot threw for ${m.from}: ${err.message}`));
       });
       (value.statuses || []).forEach((s) => {
         logger.info(`WhatsApp status update: message ${s.id} -> ${s.status} (recipient ${s.recipient_id})`);
       });
     }
   }
-
-  // Meta requires a fast 200 ack regardless of what the payload contained, or it starts
-  // retrying/escalating the same event.
-  return res.sendStatus(200);
 };
 
 module.exports = { verifyWhatsappWebhook, receiveWhatsappWebhook };
