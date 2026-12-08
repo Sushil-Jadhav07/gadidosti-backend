@@ -1822,6 +1822,47 @@ const runMigrations = async (client) => {
       ALTER TABLE trips ADD COLUMN IF NOT EXISTS maintenance_since TIMESTAMPTZ;
     `);
 
+    // ── LOCAL MARKET RATE CARD — Sampla/Rohtak/Jhajjar 2026 (mirrors pricing.model.js's
+    // DEFAULT_LOCAL_MARKETS) ──
+    // Seeds the new `config.localMarkets` key for production's existing pricing_config row,
+    // same "merge in once, leave admin-editable after" pattern as serviceCharge above — only if
+    // it isn't already there, so re-running this (every server restart) never clobbers whatever
+    // an admin has since edited via the Pricing page's new Local Market card.
+    await client.query(`
+      UPDATE pricing_config
+      SET config = config || '{
+        "localMarkets": {
+          "samplaRohtakJhajjar": {
+            "label": "Sampla / Rohtak / Jhajjar",
+            "cities": ["Sampla", "Rohtak", "Jhajjar"],
+            "localRates": {
+              "tata_ace":   {"baseFare": 250,  "baseKm": 5, "perKm": 14, "waitingPerMin": 2},
+              "pickup_8ft": {"baseFare": 350,  "baseKm": 5, "perKm": 16, "waitingPerMin": 2},
+              "14ft":       {"baseFare": 600,  "baseKm": 5, "perKm": 22, "waitingPerMin": 3},
+              "17ft":       {"baseFare": 800,  "baseKm": 5, "perKm": 28, "waitingPerMin": 3},
+              "19ft":       {"baseFare": 1000, "baseKm": 5, "perKm": 32, "waitingPerMin": 4},
+              "22ft":       {"baseFare": 1000, "baseKm": 5, "perKm": 32, "waitingPerMin": 4}
+            },
+            "freeWaitMin": 30,
+            "fixedRoutes": [
+              {"towns": ["Sampla", "Rohtak"],      "distanceKm": 25, "prices": {"tata_ace": 650,  "pickup_8ft": 750,  "14ft": 1100}},
+              {"towns": ["Sampla", "Jhajjar"],     "distanceKm": 22, "prices": {"tata_ace": 600,  "pickup_8ft": 700,  "14ft": 1050}},
+              {"towns": ["Sampla", "Bahadurgarh"], "distanceKm": 30, "prices": {"tata_ace": 750,  "pickup_8ft": 850,  "14ft": 1250}},
+              {"towns": ["Rohtak", "Jhajjar"],     "distanceKm": 35, "prices": {"tata_ace": 850,  "pickup_8ft": 950,  "14ft": 1400}},
+              {"towns": ["Rohtak", "Delhi"],       "distanceKm": 75, "prices": {"tata_ace": 1600, "pickup_8ft": 1800, "14ft": 2500}},
+              {"towns": ["Sampla", "Delhi"],       "distanceKm": 65, "prices": {"tata_ace": 1400, "pickup_8ft": 1600, "14ft": 2300}},
+              {"towns": ["Jhajjar", "Gurugram"],   "distanceKm": 55, "prices": {"tata_ace": 1300, "pickup_8ft": 1500, "14ft": 2200}},
+              {"towns": ["Rohtak", "Panipat"],     "distanceKm": 70, "prices": {"tata_ace": 1500, "pickup_8ft": 1700, "14ft": 2400}}
+            ],
+            "outstationRatePerKm": {"tata_ace": 15, "pickup_8ft": 17, "14ft": 24, "17ft": 30},
+            "nightChargePct": 0.1
+          }
+        }
+      }'::jsonb
+      WHERE id = '00000000-0000-0000-0000-000000000001'
+        AND NOT (config ? 'localMarkets');
+    `);
+
     console.log('✅ Migrations complete!');
   } catch (err) {
     console.error('❌ Migration failed:', err.message);

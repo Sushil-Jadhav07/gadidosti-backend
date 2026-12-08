@@ -56,6 +56,144 @@ const DEFAULT_REGION_ZONES = {
   kerala: ['Kerala'],
 };
 
+// ─── LOCAL MARKET RATE CARDS (e.g. Sampla/Rohtak/Jhajjar, 2026) ─────────────────────────────────
+// A named regional rate card that REPLACES the distance-band lookup above whenever a trip is
+// to/from one of its configured "home" towns — admin-editable, same singleton-config pattern as
+// the region rates/zones above, just keyed by town name (matched against pickup/drop address
+// text) instead of the drop-off state. Confirmed rate card: a same-town ride uses a flat
+// base-fare-plus-per-km-beyond formula; a specific named pair of towns gets a flat price instead
+// of that formula (confirmed by the card's own worked example: the formula gives ₹530, the
+// named-route price of ₹650 — which the card itself says already includes a traffic/return-empty
+// allowance — is what's actually charged); anywhere else reachable from a home town falls back to
+// a flat outstation per-km rate (one side only; this app has no round-trip booking concept to key
+// a round-trip rate off of). Returns null from computeLocalMarketFare below (→ caller falls back
+// to computeVehicleFare, completely unchanged) whenever neither pickup nor drop resolves to a
+// known town, or the truck category isn't covered by whichever mode would otherwise apply.
+const DEFAULT_LOCAL_MARKETS = {
+  samplaRohtakJhajjar: {
+    label: 'Sampla / Rohtak / Jhajjar',
+    cities: ['Sampla', 'Rohtak', 'Jhajjar'],
+    localRates: {
+      tata_ace:   { baseFare: 250, baseKm: 5, perKm: 14, waitingPerMin: 2 },
+      pickup_8ft: { baseFare: 350, baseKm: 5, perKm: 16, waitingPerMin: 2 },
+      '14ft':     { baseFare: 600, baseKm: 5, perKm: 22, waitingPerMin: 3 },
+      '17ft':     { baseFare: 800, baseKm: 5, perKm: 28, waitingPerMin: 3 },
+      '19ft':     { baseFare: 1000, baseKm: 5, perKm: 32, waitingPerMin: 4 },
+      '22ft':     { baseFare: 1000, baseKm: 5, perKm: 32, waitingPerMin: 4 },
+    },
+    freeWaitMin: 30,
+    fixedRoutes: [
+      { towns: ['Sampla', 'Rohtak'],       distanceKm: 25, prices: { tata_ace: 650,  pickup_8ft: 750,  '14ft': 1100 } },
+      { towns: ['Sampla', 'Jhajjar'],      distanceKm: 22, prices: { tata_ace: 600,  pickup_8ft: 700,  '14ft': 1050 } },
+      { towns: ['Sampla', 'Bahadurgarh'],  distanceKm: 30, prices: { tata_ace: 750,  pickup_8ft: 850,  '14ft': 1250 } },
+      { towns: ['Rohtak', 'Jhajjar'],      distanceKm: 35, prices: { tata_ace: 850,  pickup_8ft: 950,  '14ft': 1400 } },
+      { towns: ['Rohtak', 'Delhi'],        distanceKm: 75, prices: { tata_ace: 1600, pickup_8ft: 1800, '14ft': 2500 } },
+      { towns: ['Sampla', 'Delhi'],        distanceKm: 65, prices: { tata_ace: 1400, pickup_8ft: 1600, '14ft': 2300 } },
+      { towns: ['Jhajjar', 'Gurugram'],    distanceKm: 55, prices: { tata_ace: 1300, pickup_8ft: 1500, '14ft': 2200 } },
+      { towns: ['Rohtak', 'Panipat'],      distanceKm: 70, prices: { tata_ace: 1500, pickup_8ft: 1700, '14ft': 2400 } },
+    ],
+    // One-side only — the rate card's own round-trip column is dropped; there is no round-trip
+    // booking concept anywhere in this app to key it off of.
+    outstationRatePerKm: { tata_ace: 15, pickup_8ft: 17, '14ft': 24, '17ft': 30 },
+    // The only "Extra Charge" from the rate card actually automated here (confirmed scope) —
+    // loading/unloading labour and the return-load discount both need booking-flow fields/
+    // matching logic that doesn't exist yet, and are left as manual/admin discretion instead.
+    nightChargePct: 0.10,
+  },
+};
+
+// Every town a market's pricing actually keys off — the configured "home" cities plus every
+// other town named in a fixed route (Delhi/Gurugram/Panipat/Bahadurgarh above never get their
+// own local rate, only a fixed-route price to/from a home town) — derived, not hand-duplicated.
+const knownTownsFor = (market) => {
+  const towns = new Set((market.cities || []).map((c) => String(c).toLowerCase()));
+  (market.fixedRoutes || []).forEach((r) => (r.towns || []).forEach((t) => towns.add(String(t).toLowerCase())));
+  return towns;
+};
+
+// Case-insensitive substring match against free-text pickup/drop address text — the same
+// approach booking.validation.js's isWithinCity already uses for "is this address within this
+// city," not a new matching strategy. Returns the matched town (lowercased) or null.
+const resolveTown = (addressText, market) => {
+  const lower = String(addressText || '').toLowerCase();
+  if (!lower) return null;
+  for (const town of knownTownsFor(market)) {
+    if (lower.includes(town)) return town;
+  }
+  return null;
+};
+
+const isHomeCity = (town, market) => (market.cities || []).some((c) => String(c).toLowerCase() === town);
+
+// `distanceKm` is the real trip distance — used only for the outstation per-km mode. A fixed
+// route quotes its own flat price regardless of the actual measured distance (matches the rate
+// card's own worked example: the fixed price, not the formula, is what's charged). Checks every
+// configured market in turn; the first one where at least one end resolves to one of its towns
+// wins (markets aren't expected to overlap in practice).
+const computeLocalMarketFare = (distanceKm, truckCategory, pickupLocation, dropLocation, config) => {
+  const markets = (config?.localMarkets && Object.keys(config.localMarkets).length) ? config.localMarkets : DEFAULT_LOCAL_MARKETS;
+  const dist = Number(distanceKm) || 0;
+
+  for (const market of Object.values(markets)) {
+    const pickupTown = resolveTown(pickupLocation, market);
+    const dropTown = resolveTown(dropLocation, market);
+    if (!pickupTown && !dropTown) continue; // this market has nothing to do with this trip
+
+    if (pickupTown && dropTown && pickupTown === dropTown && isHomeCity(pickupTown, market)) {
+      const rate = market.localRates?.[truckCategory];
+      if (rate) {
+        const baseFare = Number(rate.baseFare) || 0;
+        const extraKm = Math.max(0, dist - (Number(rate.baseKm) || 0));
+        const distanceFare = round2(extraKm * (Number(rate.perKm) || 0));
+        return {
+          baseFare, distanceFare, subtotal: round2(baseFare + distanceFare),
+          ratePerKm: Number(rate.perKm) || 0, minimumFareApplied: false, regionApplied: null,
+          localMarketApplied: market.label, pricingMode: 'local', nightChargePct: Number(market.nightChargePct) || 0,
+        };
+      }
+    } else if (pickupTown && dropTown && pickupTown !== dropTown) {
+      const route = (market.fixedRoutes || []).find((r) => {
+        const towns = (r.towns || []).map((t) => String(t).toLowerCase());
+        return towns.includes(pickupTown) && towns.includes(dropTown);
+      });
+      const price = route?.prices?.[truckCategory];
+      if (route && price != null) {
+        return {
+          baseFare: Number(price) || 0, distanceFare: 0, subtotal: Number(price) || 0,
+          ratePerKm: null, minimumFareApplied: false, regionApplied: null,
+          localMarketApplied: market.label, pricingMode: 'fixed_route', nightChargePct: Number(market.nightChargePct) || 0,
+        };
+      }
+      // Known towns, but no fixed route (or no price for this truck category) between them —
+      // falls through to outstation below, same as a home-town-to-somewhere-unlisted trip.
+    }
+
+    if ((pickupTown && isHomeCity(pickupTown, market)) || (dropTown && isHomeCity(dropTown, market))) {
+      const ratePerKm = Number(market.outstationRatePerKm?.[truckCategory]);
+      if (ratePerKm > 0) {
+        const distanceFare = round2(dist * ratePerKm);
+        return {
+          baseFare: 0, distanceFare, subtotal: distanceFare,
+          ratePerKm, minimumFareApplied: false, regionApplied: null,
+          localMarketApplied: market.label, pricingMode: 'outstation', nightChargePct: Number(market.nightChargePct) || 0,
+        };
+      }
+    }
+  }
+  return null;
+};
+
+// Always computed in IST regardless of the server's own timezone (shift to IST, then read UTC
+// fields on the shifted instant) — the rate card's "11 PM – 5 AM" is a Haryana-local window, not
+// wherever the backend process happens to run.
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const isNightTime = (pickupTime) => {
+  const date = pickupTime ? new Date(pickupTime) : new Date();
+  if (Number.isNaN(date.getTime())) return false;
+  const istHour = new Date(date.getTime() + IST_OFFSET_MS).getUTCHours();
+  return istHour >= 23 || istHour < 5;
+};
+
 // Old trucks/bookings that still carry a pre-retaxonomy category ('small'/'medium'/'large') —
 // kept valid in the DB (existing rows aren't force-migrated, see db/51vehicle_pricing.sql) but
 // need *some* vehicle-pricing entry to compute a fare against. Maps each to the new type it's
@@ -299,12 +437,18 @@ class PricingModel {
   static async estimate({
     truckCategory, transportType, distance, capacityUsedPct, durationMin, durationInTrafficMin,
     pickupLat, pickupLng, isExpress, dropState,
+    // All three optional — omitting them just means a local-market rate card can never match,
+    // which is exactly today's behavior for every existing caller (zero change for them).
+    pickupLocation, dropLocation, pickupTime,
   }) {
     const configRow = await this.getConfig();
     if (!configRow) throw new Error('Pricing configuration not found');
     const config = configRow.config;
     const dist = Number(distance) || 0;
     const trafficMultiplier = getTrafficMultiplier(durationMin, durationInTrafficMin);
+    // Checked once, reused by both the inter and intra branches below (part-load never reaches
+    // either). null means no configured local market applies to this trip at all.
+    const localFare = computeLocalMarketFare(dist, truckCategory, pickupLocation, dropLocation, config);
     // Express Delivery is intra-city-only (confirmed scope) — silently ignored for inter-city/
     // part-load rather than erroring, since the caller may not know that rule; the controller
     // also guards this at the validation layer so a client can't be quietly charged for
@@ -359,16 +503,26 @@ class PricingModel {
     // now global (config.serviceCharge), no longer per legacy small/medium/large bucket.
     if (transportType === 'inter') {
       const cfg = config.interCity || {};
-      const { baseFare, distanceFare, ratePerKm, minimumFareApplied, regionApplied } = computeVehicleFare(dist, truckCategory, dropState, config);
-      const fuel = round2((baseFare + distanceFare) * (cfg.fuelSurcharge || 0));
-      const toll = cfg.tollHandling === 'fixed' ? Number(cfg.tollFixedAmount || 0) : Number(cfg.tollFixedAmount || 0);
+      const { baseFare, distanceFare, ratePerKm, minimumFareApplied, regionApplied } = localFare || computeVehicleFare(dist, truckCategory, dropState, config);
+      // Fuel surcharge and toll are part of the NATIONAL inter-city rate only — a local-market
+      // fare already stands on its own (no fuel line in the rate card; toll is pass-through
+      // billed separately per the card's own Extra Charges section, not an estimated add-on).
+      const fuel = localFare ? 0 : round2((baseFare + distanceFare) * (cfg.fuelSurcharge || 0));
+      const toll = localFare ? 0 : (cfg.tollHandling === 'fixed' ? Number(cfg.tollFixedAmount || 0) : Number(cfg.tollFixedAmount || 0));
       const subtotal = round2(baseFare + distanceFare + fuel + toll);
-      const trafficSurcharge = round2(subtotal * (trafficMultiplier - 1));
-      const supplySurcharge = round2(subtotal * (supplyMultiplier - 1));
-      const adjustedSubtotal = round2(subtotal + trafficSurcharge + supplySurcharge);
+      // A local-market fare is already a final, all-inclusive price — the card's own fixed-route
+      // note says so explicitly ("Traffic + Return Khali ka charge milake") — so this app's own
+      // traffic/supply surge multipliers don't stack on top of it; only the night charge does.
+      const effTrafficMultiplier = localFare ? 1 : trafficMultiplier;
+      const effSupplyMultiplier = localFare ? 1 : supplyMultiplier;
+      const trafficSurcharge = round2(subtotal * (effTrafficMultiplier - 1));
+      const supplySurcharge = round2(subtotal * (effSupplyMultiplier - 1));
+      const nightChargeApplied = !!localFare && isNightTime(pickupTime);
+      const nightChargeAmount = nightChargeApplied ? round2(subtotal * (localFare.nightChargePct || 0)) : 0;
+      const adjustedSubtotal = round2(subtotal + trafficSurcharge + supplySurcharge + nightChargeAmount);
       const platformFee = round2(computeServiceCharge(adjustedSubtotal, config));
       const total = round2(adjustedSubtotal + platformFee);
-      const haltingTier = getHaltingTier(dist);
+      const haltingTier = localFare ? null : getHaltingTier(dist);
       return {
         baseFare,
         distance: dist,
@@ -379,15 +533,21 @@ class PricingModel {
         ratePerKm,
         minimumFareApplied,
         regionApplied,
-        trafficMultiplier,
+        localMarketApplied: localFare?.localMarketApplied || null,
+        pricingMode: localFare?.pricingMode || null,
+        nightChargeApplied,
+        nightChargeAmount,
+        trafficMultiplier: effTrafficMultiplier,
         trafficSurcharge,
         nearbyTruckCount,
-        supplyMultiplier,
+        supplyMultiplier: effSupplyMultiplier,
         supplySurcharge,
         platformFee,
         total,
         // Informational only — the actual overage charge is computed at delivery time (see
         // trip.controller.js's applyHaltingCharge), once the real elapsed duration is known.
+        // Never applies to a local-market fare — these are short regional trips, nowhere near
+        // the 200km base threshold halting even starts at.
         halting: haltingTier ? {
           graceHours: haltingTier.graceHours,
           ratePerHour: getHaltingRate(config, truckCategory),
@@ -400,12 +560,17 @@ class PricingModel {
       };
     }
 
-    // intra-city — the fare itself is the same unified vehicle-pricing lookup used above.
-    const { baseFare, distanceFare, ratePerKm, minimumFareApplied, regionApplied } = computeVehicleFare(dist, truckCategory, dropState, config);
+    // intra-city — the fare itself is the same unified vehicle-pricing lookup used above,
+    // unless a local-market rate card applies (checked once, above, for both branches).
+    const { baseFare, distanceFare, ratePerKm, minimumFareApplied, regionApplied } = localFare || computeVehicleFare(dist, truckCategory, dropState, config);
     const subtotal = round2(baseFare + distanceFare);
-    const trafficSurcharge = round2(subtotal * (trafficMultiplier - 1));
-    const supplySurcharge = round2(subtotal * (supplyMultiplier - 1));
-    const adjustedSubtotal = round2(subtotal + trafficSurcharge + supplySurcharge);
+    const effTrafficMultiplier = localFare ? 1 : trafficMultiplier;
+    const effSupplyMultiplier = localFare ? 1 : supplyMultiplier;
+    const trafficSurcharge = round2(subtotal * (effTrafficMultiplier - 1));
+    const supplySurcharge = round2(subtotal * (effSupplyMultiplier - 1));
+    const nightChargeApplied = !!localFare && isNightTime(pickupTime);
+    const nightChargeAmount = nightChargeApplied ? round2(subtotal * (localFare.nightChargePct || 0)) : 0;
+    const adjustedSubtotal = round2(subtotal + trafficSurcharge + supplySurcharge + nightChargeAmount);
     const platformFee = round2(computeServiceCharge(adjustedSubtotal, config));
     const normalTotal = round2(adjustedSubtotal + platformFee);
     // Applied on top of the fully-computed normal total (matches the confirmed example: a
@@ -419,9 +584,13 @@ class PricingModel {
       ? round2(getExpectedDeliveryHours(dist, config.deliverySla) * expressCfg.slaFactor)
       : getExpectedDeliveryHours(dist, config.deliverySla);
     return {
-      baseFare, distance: dist, distanceFare, subtotal, trafficMultiplier, trafficSurcharge,
-      nearbyTruckCount, supplyMultiplier, supplySurcharge, platformFee, total,
+      baseFare, distance: dist, distanceFare, subtotal,
+      trafficMultiplier: effTrafficMultiplier, trafficSurcharge,
+      nearbyTruckCount, supplyMultiplier: effSupplyMultiplier, supplySurcharge, platformFee, total,
       ratePerKm, minimumFareApplied, regionApplied,
+      localMarketApplied: localFare?.localMarketApplied || null,
+      pricingMode: localFare?.pricingMode || null,
+      nightChargeApplied, nightChargeAmount,
       isExpress: expressActive,
       expressSurcharge,
       expectedDeliveryHours,
@@ -449,5 +618,8 @@ PricingModel.DEFAULT_DELIVERY_DATE_TIERS = DEFAULT_DELIVERY_DATE_TIERS;
 PricingModel.getExpressService = getExpressService;
 PricingModel.DEFAULT_SLA_TIERS = DEFAULT_SLA_TIERS;
 PricingModel.DEFAULT_EXPRESS_SERVICE = DEFAULT_EXPRESS_SERVICE;
+PricingModel.computeLocalMarketFare = computeLocalMarketFare;
+PricingModel.DEFAULT_LOCAL_MARKETS = DEFAULT_LOCAL_MARKETS;
+PricingModel.isNightTime = isNightTime;
 
 module.exports = PricingModel;

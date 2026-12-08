@@ -970,6 +970,7 @@ const quoteBooking = async (req, res, next) => {
       truck_category, transport_type = 'intra', distance,
       capacity_used_pct, duration_min, duration_in_traffic_min,
       pickup_lat, pickup_lng, is_express, drop_state,
+      pickup_location, drop_location,
     } = req.body;
 
     if (is_express && transport_type !== 'intra') {
@@ -987,6 +988,13 @@ const quoteBooking = async (req, res, next) => {
       pickupLng: pickup_lng,
       isExpress: is_express,
       dropState: drop_state,
+      // Optional — lets a local-market rate card (e.g. Sampla/Rohtak/Jhajjar) match here too,
+      // not just at actual booking creation. No scheduled-date context exists at quote time, so
+      // pickupTime is omitted (PricingModel.estimate defaults it to "now" for the night-charge
+      // check) — a Book Later quote previewed in daylight just won't show the night charge yet,
+      // which is already true of every other live-clock-dependent figure this estimate returns.
+      pickupLocation: pickup_location,
+      dropLocation: drop_location,
     });
     // Estimated delivery DATE (not just days-from-now) — computed here since quoteBooking has
     // no scheduled_date/is_scheduled context of its own; always relative to "now", since a
@@ -1400,6 +1408,12 @@ const createBooking = async (req, res, next) => {
         pickupLng: pickup_lng,
         isExpress: is_express,
         dropState: drop_state,
+        // Lets a local-market rate card (e.g. Sampla/Rohtak/Jhajjar) match — see
+        // PricingModel.computeLocalMarketFare. pickupTime drives that rate card's night charge:
+        // the client's actual scheduled pickup moment for a Book Later booking, else "now".
+        pickupLocation: pickup_location,
+        dropLocation: drop_location,
+        pickupTime: is_scheduled && scheduled_date ? scheduled_date : undefined,
       });
       amount = amount != null ? amount : pricingBreakdown.total;
       platformFee = pricingBreakdown.platformFee;
