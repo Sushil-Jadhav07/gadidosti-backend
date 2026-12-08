@@ -1883,6 +1883,19 @@ const runMigrations = async (client) => {
       ALTER TABLE bookings ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'app';
     `);
 
+    // ── WHATSAPP LIFECYCLE AUTOMATION (payment links) ──
+    // Mirrors the existing razorpay_qr_code_id columns/index exactly — a Payment Link is how a
+    // WhatsApp-only customer (no app, no login) pays: sent as a plain link in a WhatsApp message,
+    // confirmed via the Razorpay payment_link.paid webhook event (webhook.controller.js), not
+    // scoped to an authenticated driver/broker session the way the at-delivery QR flow is.
+    await client.query(`
+      ALTER TABLE trips ADD COLUMN IF NOT EXISTS razorpay_payment_link_id TEXT;
+      ALTER TABLE trips ADD COLUMN IF NOT EXISTS razorpay_payment_link_url TEXT;
+      ALTER TABLE trips ADD COLUMN IF NOT EXISTS razorpay_payment_link_status TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_trips_razorpay_payment_link_id ON trips(razorpay_payment_link_id) WHERE razorpay_payment_link_id IS NOT NULL;
+    `);
+
     console.log('✅ Migrations complete!');
   } catch (err) {
     console.error('❌ Migration failed:', err.message);

@@ -1600,6 +1600,51 @@ const requestTruckForBooking = async (req, res, next) => {
   }
 };
 
+// ─── PATCH /api/bookings/:id ───────────────────────────────────────────────────
+// Admin's price/trip-detail edit, used before assigning a driver (a WhatsApp-sourced lead has no
+// amount at all until admin sets one here — see adminAssignDriver below, which just uses
+// whatever amount is already on the booking). Deliberately only touches columns that live on
+// `bookings` itself — pickup/drop/truck/material/weight/quantity/amount; the admin dashboard's
+// EditBooking.jsx form also has client name/phone/email fields, but those belong to the `users`
+// row (joined in, not stored on bookings), and editing a client's identity (phone/email
+// uniqueness, re-notifying them, etc.) is a separate concern this endpoint doesn't take on.
+const EDITABLE_BOOKING_FIELDS = {
+  pickup: 'pickup_location',
+  drop: 'drop_location',
+  truck_category: 'truck_category',
+  material: 'material',
+  weight: 'weight',
+  weight_unit: 'weight_unit',
+  quantity: 'quantity',
+  amount: 'amount',
+};
+const updateBookingDetails = async (req, res, next) => {
+  try {
+    const booking = await BookingModel.findById(req.params.id);
+    if (!booking) return errorResponse(res, 404, 'Booking not found');
+
+    const fields = {};
+    for (const [bodyKey, column] of Object.entries(EDITABLE_BOOKING_FIELDS)) {
+      if (req.body[bodyKey] !== undefined) fields[column] = req.body[bodyKey];
+    }
+    if (!Object.keys(fields).length) return errorResponse(res, 422, 'No editable fields provided');
+
+    const updated = await BookingModel.update(booking.id, fields);
+
+    await AuditLogModel.log({
+      userId: req.user.id, action: 'BOOKING_DETAILS_UPDATED', entity: 'bookings', entityId: booking.id,
+      meta: { fields: Object.keys(fields) }, ipAddress: req.ip,
+    });
+
+    logger.info(`Booking ${booking.id} updated by ${req.user.role} ${req.user.id}: ${Object.keys(fields).join(', ')}`);
+    const full = await BookingModel.findById(updated.id);
+    const timeline = await BookingModel.getTimeline(full.id);
+    return successResponse(res, 200, 'Booking updated', { booking: projectBooking(full, timeline, req.user.role) });
+  } catch (err) {
+    next(err);
+  }
+};
+
 // ─── POST /api/admin/bookings/:id/assign-driver ────────────────────────────────
 // Admin's own driver-assignment path — didn't exist before this. Unlike the broker's
 // (job.controller.js's assignDriver — scoped to that broker's own fleet, via a job_request) and
@@ -1680,4 +1725,4 @@ const getClientAnalytics = async (req, res, next) => {
   }
 };
 
-module.exports = { createBooking, validateLocation, quoteBooking, listBookings, getBooking, trackBooking, requestTruckForBooking, adminAssignDriver, cancelBooking, payBooking, payFromWallet, createPaymentOrder, verifyBookingPayment, rateBooking, deleteBooking, getClientAnalytics, listEligibleBrokers, broadcastBooking, rebroadcastBooking, rebroadcastDriverFanOut, listBookingDriverRequests, getAdvanceAmount, markToBeBilled, createTrackingShareLink, getPublicTracking, getReassignmentHistory, DEFAULT_BROADCAST_RADIUS_KM };
+module.exports = { createBooking, validateLocation, quoteBooking, listBookings, getBooking, trackBooking, requestTruckForBooking, updateBookingDetails, adminAssignDriver, cancelBooking, payBooking, payFromWallet, createPaymentOrder, verifyBookingPayment, rateBooking, deleteBooking, getClientAnalytics, listEligibleBrokers, broadcastBooking, rebroadcastBooking, rebroadcastDriverFanOut, listBookingDriverRequests, getAdvanceAmount, markToBeBilled, createTrackingShareLink, getPublicTracking, getReassignmentHistory, DEFAULT_BROADCAST_RADIUS_KM };

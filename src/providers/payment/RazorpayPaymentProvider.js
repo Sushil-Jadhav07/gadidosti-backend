@@ -127,6 +127,51 @@ class RazorpayPaymentProvider extends PaymentProvider {
       // Already closed/expired — nothing to do.
     }
   }
+
+  // A remote, shareable payment page for a customer with no app/login to pay through (a
+  // WhatsApp-sourced booking) — unlike createQrCode above, which only makes sense in person
+  // (the driver shows a scannable code at delivery), this produces a `short_url` that can be
+  // pasted straight into a WhatsApp message. `accept_partial: false` so the customer can't pay
+  // less than the full amount — this app's policy for these bookings is always full payment
+  // upfront, never a partial/advance. Guards amount itself (rather than letting Razorpay reject
+  // it) since a null/zero amount is a real, expected case here: a WhatsApp lead has no price
+  // until admin sets one (see booking.controller.js's updateBookingDetails).
+  async createPaymentLink({ amount, bookingId, bookingNumber, customerName, customerPhone, description }) {
+    if (!amount || Number(amount) <= 0) {
+      throw new Error('createPaymentLink requires a positive amount');
+    }
+    let link;
+    try {
+      link = await this.client.paymentLink.create({
+        amount: Math.round(Number(amount) * 100),
+        currency: 'INR',
+        accept_partial: false,
+        description: description || `Payment for ${bookingNumber || bookingId}`,
+        customer: {
+          ...(customerName ? { name: customerName } : {}),
+          // Stored phones in this app are bare E.164 digits (e.g. "919876543210") — Razorpay
+          // wants the leading '+'.
+          ...(customerPhone ? { contact: `+${customerPhone}` } : {}),
+        },
+        notify: { sms: false, email: false }, // sent via WhatsApp ourselves, not Razorpay's own notify
+        notes: { booking_id: bookingId },
+      });
+    } catch (err) {
+      throw wrapRazorpayError(err);
+    }
+    return { id: link.id, shortUrl: link.short_url, status: link.status };
+  }
+
+  // Best-effort — e.g. a booking got repriced after a link was already sent, so the old one
+  // shouldn't still be payable. Mirrors closeQrCode's swallow-errors style (already
+  // paid/expired/cancelled links just no-op here).
+  async cancelPaymentLink(linkId) {
+    try {
+      await this.client.paymentLink.cancel(linkId);
+    } catch {
+      // Already paid/expired/cancelled — nothing to do.
+    }
+  }
 }
 
 module.exports = RazorpayPaymentProvider;

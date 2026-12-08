@@ -3,8 +3,13 @@ const { getLocationProvider } = require('../providers/location');
 const WhatsappConversationModel = require('../models/whatsappConversation.model');
 const UserModel = require('../models/user.model');
 const BookingModel = require('../models/booking.model');
+const TripModel = require('../models/trip.model');
 const PricingModel = require('../models/pricing.model');
 const NotificationModel = require('../models/notification.model');
+// One-way only: this file depends on trip.controller.js, never the reverse — trip.controller.js/
+// driverRequest.controller.js talk to getWhatsappProvider() directly instead of through here, so
+// there's no require cycle.
+const { applyPodVerified, applyPodRejected } = require('../controllers/trip.controller');
 const logger = require('../utils/logger');
 
 // Lets a customer whose pincode isn't on the admin's geofence whitelist still request a truck —
@@ -305,11 +310,49 @@ const sendPriceEstimate = async (phone, data) => {
 // (the webhook itself already ack'd 200 before this runs). Never throws outward; any failure is
 // logged and, where possible, reported back to the customer as a generic apology instead of
 // leaving them stuck with no response at all.
+// Exact-match only (not a prefix test) — a loose "starts with no/yes" match would risk
+// misreading an unrelated reply (a material named "No specific brand", someone named "Noah") as
+// a POD decision. This still can't be made fully collision-free against freeform text — accepted
+// residual risk, scoped down by only ever intercepting when a pending POD genuinely exists for
+// this phone (see below).
+const POD_CONFIRM_RE = /^(confirm|yes|approve)$/i;
+const POD_REJECT_RE = /^(reject|no|decline)$/i;
+
+// Checked before anything else, independent of whatsapp_conversations.step entirely — a customer
+// replying to a "please review your delivery photos" message has no relationship to whatever
+// booking/quote flow they happen to be sitting in. Only intercepts when a pending POD genuinely
+// exists for this phone; otherwise falls through to the normal flow completely unchanged. A tap
+// on the bot's own "Confirm" button elsewhere arrives as `kind: 'reply'`, never `kind: 'text'`,
+// so there's no collision with that existing flow.
+const tryHandlePodReply = async (phone, message) => {
+  const incoming = readIncoming(message);
+  if (incoming?.kind !== 'text') return false;
+  const text = incoming.value.trim();
+  const isConfirm = POD_CONFIRM_RE.test(text);
+  const isReject = POD_REJECT_RE.test(text);
+  if (!isConfirm && !isReject) return false;
+
+  const trip = await TripModel.findPendingPodForPhone(phone);
+  if (!trip) return false;
+
+  const client = await UserModel.findByPhone(phone);
+  if (isConfirm) {
+    await applyPodVerified(trip, client?.id || null);
+    await provider().sendText({ to: phone, body: '✅ Thanks! Delivery confirmed — we\'ll wrap up your booking shortly.' });
+  } else {
+    await applyPodRejected(trip, 'Rejected via WhatsApp', client?.id || null);
+    await provider().sendText({ to: phone, body: 'Got it — we\'ve asked your driver to re-upload the delivery photos. Our team will follow up if needed.' });
+  }
+  return true;
+};
+
 const handleIncomingMessage = async (message) => {
   const phone = message.from;
   if (!phone) return;
 
   try {
+    if (await tryHandlePodReply(phone, message)) return;
+
     const { conversation, created } = await WhatsappConversationModel.findOrCreate(phone);
     const isFreshStart = created || conversation.step === 'completed';
 

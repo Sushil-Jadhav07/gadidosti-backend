@@ -1,12 +1,12 @@
 const express = require('express');
 const router = express.Router();
 
-const { createBooking, validateLocation, quoteBooking, listBookings, getBooking, trackBooking, requestTruckForBooking, adminAssignDriver, cancelBooking, payBooking, payFromWallet, createPaymentOrder, verifyBookingPayment, rateBooking, deleteBooking, getClientAnalytics, listEligibleBrokers, listBookingDriverRequests, rebroadcastBooking, getAdvanceAmount, markToBeBilled, createTrackingShareLink, getPublicTracking, getReassignmentHistory } = require('../controllers/booking.controller');
+const { createBooking, validateLocation, quoteBooking, listBookings, getBooking, trackBooking, requestTruckForBooking, updateBookingDetails, adminAssignDriver, cancelBooking, payBooking, payFromWallet, createPaymentOrder, verifyBookingPayment, rateBooking, deleteBooking, getClientAnalytics, listEligibleBrokers, listBookingDriverRequests, rebroadcastBooking, getAdvanceAmount, markToBeBilled, createTrackingShareLink, getPublicTracking, getReassignmentHistory } = require('../controllers/booking.controller');
 const { getBookingOffers } = require('../controllers/job.controller');
 const { authenticate, authorize, requireAdminPage } = require('../middleware/auth.middleware');
 const validate = require('../middleware/validate.middleware');
 const idempotent = require('../middleware/idempotency.middleware');
-const { createBookingValidation, quoteBookingValidation } = require('../validations/booking.validation');
+const { createBookingValidation, quoteBookingValidation, updateBookingDetailsValidation } = require('../validations/booking.validation');
 const { requestTruckValidation, adminAssignDriverValidation } = require('../validations/driverRequest.validation');
 
 /**
@@ -264,6 +264,35 @@ router.get('/bookings', authenticate, requireAdminPage('bookings', 'invoices'), 
  *             schema: { $ref: '#/components/schemas/ErrorResponse' }
  */
 router.get('/bookings/:id', authenticate, requireAdminPage('bookings', 'invoices'), getBooking);
+
+/**
+ * @swagger
+ * /api/bookings/{id}:
+ *   patch:
+ *     tags: [Bookings]
+ *     summary: Edit a booking's price/trip details (admin) — the only way to set `amount` on a
+ *       booking that was created with none (e.g. a WhatsApp-sourced lead), which must happen
+ *       before POST /api/admin/bookings/{id}/assign-driver can meaningfully price a driver request.
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: Booking updated
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/SuccessResponse' }
+ *       404:
+ *         description: Booking not found
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/ErrorResponse' }
+ */
+router.patch('/bookings/:id', authenticate, authorize('admin', 'staff'), requireAdminPage('bookings'), updateBookingDetailsValidation, validate, updateBookingDetails);
 
 /**
  * @swagger

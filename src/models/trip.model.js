@@ -5,7 +5,7 @@ const SELECT_WITH_JOINS = `
          broker.name  AS broker_name,  broker.phone  AS broker_phone,
          driver.name  AS driver_name,  driver.phone  AS driver_phone,
          client.id    AS client_id,    client.name  AS client_name, client.phone AS client_phone,
-         b.truck_id, b.booking_number, t.registration AS truck_reg, b.eway_bill_number,
+         b.truck_id, b.booking_number, b.source AS booking_source, t.registration AS truck_reg, b.eway_bill_number,
          b.payment_status AS booking_payment_status, b.amount AS booking_amount,
          b.amount_paid AS booking_amount_paid, b.transport_type, b.truck_category, b.is_express AS booking_is_express,
          dp.upi_id AS driver_upi_id,
@@ -363,6 +363,38 @@ class TripModel {
   // Looked up by the Razorpay webhook, which only ever hands back the qr_code id, not a trip id.
   static async findByRazorpayQrCodeId(qrCodeId) {
     const result = await pool.query(`${SELECT_WITH_JOINS} WHERE tr.razorpay_qr_code_id = $1`, [qrCodeId]);
+    return result.rows[0] || null;
+  }
+
+  // Razorpay Payment Link — how a WhatsApp-only customer (no app, no authenticated session) pays
+  // remotely, as opposed to the in-person QR above. Same "one active link at a time, a fresh
+  // create overwrites it" shape.
+  static async setRazorpayPaymentLink(id, { linkId, url, status }) {
+    const result = await pool.query(
+      `UPDATE trips SET razorpay_payment_link_id = $1, razorpay_payment_link_url = $2, razorpay_payment_link_status = $3, updated_at = NOW()
+       WHERE id = $4 RETURNING *`,
+      [linkId, url, status, id]
+    );
+    return result.rows[0] || null;
+  }
+
+  // Looked up by the Razorpay webhook's payment_link.paid event, which only hands back the
+  // payment_link id, not a trip id.
+  static async findByRazorpayPaymentLinkId(linkId) {
+    const result = await pool.query(`${SELECT_WITH_JOINS} WHERE tr.razorpay_payment_link_id = $1`, [linkId]);
+    return result.rows[0] || null;
+  }
+
+  // The one trip (if any) waiting on THIS phone number to reply "Confirm"/"Reject" to a proof-
+  // of-delivery message — used by whatsappBookingBot.js to route a plain-text reply to the right
+  // trip, since a WhatsApp customer has no app screen to tap Approve/Reject on at all. Scoped to
+  // source='whatsapp' bookings only — an app customer's POD approval stays app-only, unaffected.
+  static async findPendingPodForPhone(phone) {
+    const result = await pool.query(
+      `${SELECT_WITH_JOINS} WHERE client.phone = $1 AND tr.pod_status = 'pending_verification' AND b.source = 'whatsapp'
+       ORDER BY tr.created_at DESC LIMIT 1`,
+      [phone]
+    );
     return result.rows[0] || null;
   }
 

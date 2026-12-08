@@ -22,6 +22,7 @@ const { haversineKm, AVERAGE_SPEED_KMPH } = require('../utils/geo');
 const { getIO } = require('../realtime/socket');
 
 const RazorpayPaymentProvider = require('../providers/payment/RazorpayPaymentProvider');
+const { getWhatsappProvider } = require('../providers/whatsapp');
 
 const storageProvider = getStorageProvider();
 const STATUS_STEPS = ['pending', 'confirmed', 'assigned', 'en_route_pickup', 'picked_up', 'in_transit', 'delivered', 'completed'];
@@ -65,6 +66,34 @@ const BROKER_STATUS_MESSAGES = {
   delivered: (t) => `Your driver marked ${t.booking_number || 'a booking'} as delivered.`,
   completed: (t) => `Trip ${t.booking_number || ''} has been completed.`,
   cancelled: (t) => `Trip ${t.booking_number || 'a booking'} was cancelled.`,
+};
+
+// The client-facing counterpart to BROKER_STATUS_MESSAGES above — but only sent for a
+// source='whatsapp' booking (trip.booking_source, joined in trip.model.js's SELECT_WITH_JOINS),
+// since an app customer already gets this via push/the in-app tracker and has no 24h messaging-
+// window concern the way a WhatsApp send does. 'completed' is handled separately, in the
+// isNewCompletion branch below, where the final payment-status context is already computed.
+// Reuses one generic template (wa_trip_status_update, {{1}}=booking_number, {{2}}=this text)
+// rather than a template per status — simpler to get Meta's template approval for.
+const WHATSAPP_STATUS_MESSAGES = {
+  picked_up: 'Your shipment has been picked up and is on its way.',
+  in_transit: 'Your shipment is in transit.',
+  delivered: 'Your shipment has been delivered.',
+  cancelled: 'Your booking has been cancelled.',
+};
+
+// Fire-and-forget — never let a WhatsApp/Meta hiccup block the status-update response a driver's
+// app is waiting on.
+const sendWhatsappStatusUpdate = (trip, statusMessage) => {
+  if (!trip.client_phone) return;
+  getWhatsappProvider().sendTemplate({
+    to: trip.client_phone,
+    templateName: 'wa_trip_status_update',
+    components: [{ type: 'body', parameters: [
+      { type: 'text', text: trip.booking_number || '' },
+      { type: 'text', text: statusMessage },
+    ] }],
+  }).catch((err) => logger.error(`WhatsApp status update failed for trip ${trip.id}: ${err.message}`));
 };
 
 // A trip is "active" (still underway, incident-reportable) once it's past creation
@@ -692,12 +721,31 @@ const updateTripStatus = async (req, res, next) => {
           meta: { trip_id: id, booking_id: trip.booking_id },
         });
       }
+
+      if (trip.booking_source === 'whatsapp' && trip.client_phone) {
+        getWhatsappProvider().sendTemplate({
+          to: trip.client_phone,
+          templateName: 'wa_trip_completed',
+          components: [{ type: 'body', parameters: [
+            { type: 'text', text: trip.booking_number || '' },
+            { type: 'text', text: booking.payment_status === 'paid' ? 'Your invoice and payment receipt are ready.' : 'Your invoice is ready.' },
+          ] }],
+        }).catch((err) => logger.error(`WhatsApp completion message failed for trip ${id}: ${err.message}`));
+      }
     } else if (status === 'cancelled') {
       // Same fix as completion — a cancelled trip must also release the driver/truck, unless
       // another of the driver's trips is still active (see the completion branch above).
       const driverStillBusy = trip.driver_id && await TripModel.hasOtherActiveTrips(trip.driver_id, trip.id);
       if (trip.driver_id && !driverStillBusy) await DriverProfileModel.update(trip.driver_id, { status: 'available' });
       if (trip.truck_id && !driverStillBusy) await TruckModel.update(trip.truck_id, { status: 'available' });
+    }
+
+    // 'completed' is sent above, inside the isNewCompletion branch, where the final payment-
+    // status context is already computed — this covers every OTHER milestone, including
+    // 'cancelled' (the completion branch above never reaches this point for 'completed' on an
+    // idempotent re-call, since that path returns early — so no duplicate sends either way).
+    if (trip.booking_source === 'whatsapp' && status !== 'completed' && WHATSAPP_STATUS_MESSAGES[status]) {
+      sendWhatsappStatusUpdate(trip, WHATSAPP_STATUS_MESSAGES[status]);
     }
 
     if (trip.broker_id && BROKER_STATUS_MESSAGES[status]) {
@@ -1238,6 +1286,22 @@ const uploadPod = async (req, res, next) => {
       }
       const timeline = await TripModel.getTimeline(id);
       await emitTripStatusUpdate(updatedTrip, timeline);
+
+      // No app screen to tap Approve/Reject on, so a WhatsApp-only customer confirms by plain
+      // text reply instead — see whatsappBookingBot.js's handling of "Confirm"/"Reject", routed
+      // via TripModel.findPendingPodForPhone. No image-sending capability exists in this
+      // codebase, so the photos are sent as plain (auto-linkified) URLs, not inline images.
+      if (trip.booking_source === 'whatsapp' && trip.client_phone) {
+        getWhatsappProvider().sendTemplate({
+          to: trip.client_phone,
+          templateName: 'wa_pod_ready',
+          components: [{ type: 'body', parameters: [
+            { type: 'text', text: trip.client_name || 'there' },
+            { type: 'text', text: trip.booking_number || '' },
+            { type: 'text', text: uploadedUrls.join(' | ') },
+          ] }],
+        }).catch((err) => logger.error(`WhatsApp POD-ready message failed for trip ${id}: ${err.message}`));
+      }
     }
 
     await AuditLogModel.log({
@@ -1265,12 +1329,61 @@ const uploadPod = async (req, res, next) => {
   }
 };
 
+// Shared by the HTTP handler below and whatsappBookingBot.js (a WhatsApp-only customer has no
+// app screen to tap Approve on — they reply "Confirm" in plain text instead, routed via
+// TripModel.findPendingPodForPhone to here with their own real user id as verifiedByUserId).
+// Deliberately just flips pod_status; doesn't complete the trip itself — the driver's own app
+// calls PATCH .../status {completed} next (already polling/listening for trip-status-updated),
+// reusing the exact same completion path rather than duplicating it here.
+const applyPodVerified = async (trip, verifiedByUserId) => {
+  const updated = await TripModel.setPodStatus(trip.id, { status: 'verified', verifiedBy: verifiedByUserId });
+
+  await AuditLogModel.log({
+    userId: verifiedByUserId, action: 'TRIP_POD_VERIFIED', entity: 'trips', entityId: trip.id, ipAddress: null,
+  });
+
+  if (trip.driver_id) {
+    await NotificationModel.create({
+      userId: trip.driver_id,
+      title: 'Proof of delivery approved',
+      message: 'The customer confirmed your proof of delivery — you can now complete the trip.',
+      type: 'trip',
+      meta: { trip_id: trip.id, booking_id: trip.booking_id },
+    });
+  }
+
+  const timeline = await TripModel.getTimeline(trip.id);
+  await emitTripStatusUpdate(updated, timeline);
+  return updated;
+};
+
+// Shared by the HTTP handler below and whatsappBookingBot.js — see applyPodVerified. Existing
+// trip_pod_photos rows are left alone (audit trail) — the next upload that brings the count back
+// over MIN_UPLOADS_PER_TRIP re-triggers 'pending_verification' automatically (see uploadPod),
+// giving the client another look.
+const applyPodRejected = async (trip, reason, verifiedByUserId) => {
+  const updated = await TripModel.setPodStatus(trip.id, { status: 'rejected', rejectionReason: reason, verifiedBy: verifiedByUserId });
+
+  await AuditLogModel.log({
+    userId: verifiedByUserId, action: 'TRIP_POD_REJECTED', entity: 'trips', entityId: trip.id, meta: { reason }, ipAddress: null,
+  });
+
+  if (trip.driver_id) {
+    await NotificationModel.create({
+      userId: trip.driver_id,
+      title: 'Proof of delivery rejected',
+      message: `The customer rejected your proof of delivery: ${reason}. Please upload new photos.`,
+      type: 'trip',
+      meta: { trip_id: trip.id, booking_id: trip.booking_id },
+    });
+  }
+
+  const timeline = await TripModel.getTimeline(trip.id);
+  await emitTripStatusUpdate(updated, timeline);
+  return updated;
+};
+
 // ─── PATCH /api/trips/:id/pod/verify ───────────────────────────────────────────
-// The client's approval — the actual gate on the driver's 'delivered' -> 'completed' transition
-// (see updateTripStatus above). Deliberately just flips pod_status; doesn't complete the trip
-// itself. The driver's own app is what calls PATCH .../status {completed} next (already polling/
-// listening for trip-status-updated), so this reuses the exact same completion path — settlement,
-// notifications, freeing up the driver/truck — rather than duplicating any of that here.
 const verifyPod = async (req, res, next) => {
   try {
     const { id } = req.params;
@@ -1281,24 +1394,8 @@ const verifyPod = async (req, res, next) => {
       return errorResponse(res, 409, 'There is no proof of delivery waiting for your review on this trip.');
     }
 
-    const updated = await TripModel.setPodStatus(id, { status: 'verified', verifiedBy: req.user.id });
-
-    await AuditLogModel.log({
-      userId: req.user.id, action: 'TRIP_POD_VERIFIED', entity: 'trips', entityId: id, ipAddress: req.ip,
-    });
-
-    if (trip.driver_id) {
-      await NotificationModel.create({
-        userId: trip.driver_id,
-        title: 'Proof of delivery approved',
-        message: 'The customer confirmed your proof of delivery — you can now complete the trip.',
-        type: 'trip',
-        meta: { trip_id: id, booking_id: trip.booking_id },
-      });
-    }
-
+    const updated = await applyPodVerified(trip, req.user.id);
     const timeline = await TripModel.getTimeline(id);
-    await emitTripStatusUpdate(updated, timeline);
 
     logger.info(`Client ${req.user.id} verified POD for trip ${id}`);
     return successResponse(res, 200, 'Proof of delivery approved', { trip: await projectTrip(updated, timeline) });
@@ -1308,9 +1405,6 @@ const verifyPod = async (req, res, next) => {
 };
 
 // ─── PATCH /api/trips/:id/pod/reject ───────────────────────────────────────────
-// Sends the driver back to re-upload. Existing trip_pod_photos rows are left alone (audit
-// trail) — the next upload that brings the count back over MIN_UPLOADS_PER_TRIP re-triggers
-// 'pending_verification' automatically (see uploadPod), giving the client another look.
 const rejectPod = async (req, res, next) => {
   try {
     const { id } = req.params;
@@ -1324,24 +1418,8 @@ const rejectPod = async (req, res, next) => {
       return errorResponse(res, 409, 'There is no proof of delivery waiting for your review on this trip.');
     }
 
-    const updated = await TripModel.setPodStatus(id, { status: 'rejected', rejectionReason: reason.trim(), verifiedBy: req.user.id });
-
-    await AuditLogModel.log({
-      userId: req.user.id, action: 'TRIP_POD_REJECTED', entity: 'trips', entityId: id, meta: { reason: reason.trim() }, ipAddress: req.ip,
-    });
-
-    if (trip.driver_id) {
-      await NotificationModel.create({
-        userId: trip.driver_id,
-        title: 'Proof of delivery rejected',
-        message: `The customer rejected your proof of delivery: ${reason.trim()}. Please upload new photos.`,
-        type: 'trip',
-        meta: { trip_id: id, booking_id: trip.booking_id },
-      });
-    }
-
+    const updated = await applyPodRejected(trip, reason.trim(), req.user.id);
     const timeline = await TripModel.getTimeline(id);
-    await emitTripStatusUpdate(updated, timeline);
 
     logger.info(`Client ${req.user.id} rejected POD for trip ${id}: ${reason.trim()}`);
     return successResponse(res, 200, 'Proof of delivery rejected', { trip: await projectTrip(updated, timeline) });
@@ -1363,7 +1441,7 @@ const finalizeTripPayment = async ({ trip, mode, collectedByUserId, collectedByR
     paid_at: new Date(),
   });
 
-  const modeLabel = mode === 'upi' ? 'UPI' : mode === 'razorpay_qr' ? 'QR code' : 'cash';
+  const modeLabel = mode === 'upi' ? 'UPI' : mode === 'razorpay_qr' ? 'QR code' : mode === 'razorpay_payment_link' ? 'payment link' : 'cash';
   const collectorLabel = collectedByRole === 'broker' ? (trip.broker_name || 'the broker')
     : collectedByRole === 'driver' ? (trip.driver_name || 'the driver')
     : (trip.driver_name || 'the driver'); // webhook path — no human tapped anything, attribute to the driver who showed the QR
@@ -1590,4 +1668,5 @@ module.exports = {
   toggleMaintenance,
   reportIssue, listIncidents, resolveIncident, updateMechanicRequest, uploadPod, verifyPod, rejectPod, collectPayment, getPodFile,
   createPaymentQrCode, getPaymentQrStatus, getPaymentQrImage, finalizeTripPayment,
+  applyPodVerified, applyPodRejected,
 };

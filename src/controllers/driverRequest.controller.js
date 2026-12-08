@@ -7,7 +7,10 @@ const TruckModel = require('../models/truck.model');
 const DriverProfileModel = require('../models/driverProfile.model');
 const AuditLogModel = require('../models/auditLog.model');
 const NotificationModel = require('../models/notification.model');
+const UserModel = require('../models/user.model');
 const { getIO } = require('../realtime/socket');
+const { getWhatsappProvider } = require('../providers/whatsapp');
+const RazorpayPaymentProvider = require('../providers/payment/RazorpayPaymentProvider');
 const { successResponse, errorResponse } = require('../utils/response');
 const logger = require('../utils/logger');
 
@@ -285,7 +288,93 @@ const finalizeDriverRequest = async (driverRequest, amount) => {
   await TripModel.addTimelineStep(trip.id, { step: 'In Transit', done: false, position: 1, occurredAt: null });
   await TripModel.addTimelineStep(trip.id, { step: 'Delivered', done: false, position: 2, occurredAt: null });
 
+  // Fire-and-forget — this function runs inside the driver's own "Accept" HTTP request (both
+  // callers below are driver-facing endpoints); a slow/down WhatsApp or Razorpay API must never
+  // delay or fail that response. `booking.source` is a plain column on the row
+  // advanceStatusIfCurrent already returned above, so this check is free — the re-fetch inside
+  // notifyWhatsappDriverAssigned only happens for the (rare) WhatsApp case.
+  if (booking.source === 'whatsapp') {
+    notifyWhatsappDriverAssigned(booking.id, trip).catch((err) => (
+      logger.error(`notifyWhatsappDriverAssigned failed for booking ${booking.id}: ${err.message}`)
+    ));
+  }
+
   return { booking, trip };
+};
+
+// A WhatsApp-only customer (no app, no login) has no other way to learn any of this — driver
+// name/phone, the pickup OTP (normally only ever shown in the client app's own screens), a live
+// tracking link (the public, no-login `/t/:token` page already exists — see
+// booking.controller.js's createTrackingShareLink/getPublicTracking — nothing before this auto-
+// generated/sent it), and a Razorpay Payment Link for the full amount (this app's policy for
+// these bookings: always full payment upfront, never advance/COD/to-be-billed — see
+// RazorpayPaymentProvider.createPaymentLink). The payment-link step is its own try/catch so a
+// Razorpay failure (most commonly: admin hasn't priced this booking yet, see
+// booking.controller.js's updateBookingDetails) never prevents the driver-assigned message
+// itself from going out.
+const notifyWhatsappDriverAssigned = async (bookingId, trip) => {
+  const booking = await BookingModel.findById(bookingId); // joined view — client_phone/driver_name/driver_phone
+  if (!booking?.client_phone) return;
+
+  const token = await BookingModel.getOrCreateTrackingShareToken(bookingId);
+  const trackingUrl = `${(process.env.CLIENT_WEB_BASE_URL || 'https://gadidostclient.asynk.in').replace(/\/+$/, '')}/t/${token}`;
+
+  await getWhatsappProvider().sendTemplate({
+    to: booking.client_phone,
+    templateName: 'wa_driver_assigned',
+    components: [{
+      type: 'body',
+      parameters: [
+        { type: 'text', text: booking.client_name || 'there' },
+        { type: 'text', text: booking.booking_number },
+        { type: 'text', text: booking.driver_name || 'Driver' },
+        { type: 'text', text: booking.driver_phone || '' },
+        { type: 'text', text: trip.pickup_otp_code || '' },
+        { type: 'text', text: trackingUrl },
+      ],
+    }],
+  });
+
+  if (!(Number(booking.amount) > 0)) {
+    logger.warn(`WhatsApp booking ${booking.id} assigned a driver with no amount set — payment link skipped`);
+    const { users: admins } = await UserModel.findAll({ role: 'admin', limit: 100 });
+    await Promise.all((admins || []).map((admin) => NotificationModel.create({
+      userId: admin.id,
+      title: 'WhatsApp booking needs pricing',
+      message: `Booking ${booking.booking_number} was assigned a driver but has no price set, so no payment link could be sent. Set its amount (Edit Booking) and resend.`,
+      type: 'booking',
+      meta: { booking_id: booking.id },
+    })));
+    return;
+  }
+
+  try {
+    const link = await new RazorpayPaymentProvider().createPaymentLink({
+      amount: booking.amount,
+      bookingId: booking.id,
+      bookingNumber: booking.booking_number,
+      customerName: booking.client_name,
+      customerPhone: booking.client_phone,
+      description: `GadiDost booking ${booking.booking_number}`,
+    });
+    await TripModel.setRazorpayPaymentLink(trip.id, { linkId: link.id, url: link.shortUrl, status: link.status });
+
+    await getWhatsappProvider().sendTemplate({
+      to: booking.client_phone,
+      templateName: 'wa_payment_request',
+      components: [{
+        type: 'body',
+        parameters: [
+          { type: 'text', text: booking.client_name || 'there' },
+          { type: 'text', text: booking.booking_number },
+          { type: 'text', text: String(booking.amount) },
+          { type: 'text', text: link.shortUrl },
+        ],
+      }],
+    });
+  } catch (err) {
+    logger.error(`WhatsApp payment link creation failed for booking ${booking.id}: ${err.message}`);
+  }
 };
 
 // ─── PATCH /api/driver-requests/:id/accept ────────────────────────────────────
@@ -690,4 +779,5 @@ module.exports = {
   listDriverRequests, getDriverRequest, getDriverRequestForBooking,
   projectDriverRequest, emitDriverRequestUpdate, emitDriverRequestCreated,
   MAX_COUNTERS_PER_SIDE, countClientCounters, countRespondentCounters,
+  notifyWhatsappDriverAssigned,
 };

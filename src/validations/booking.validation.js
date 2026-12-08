@@ -146,4 +146,18 @@ const quoteBookingValidation = [
   body('is_express').optional({ nullable: true }).isBoolean().withMessage('is_express must be a boolean'),
 ];
 
-module.exports = { createBookingValidation, quoteBookingValidation };
+// PATCH /api/bookings/:id (admin price/trip-detail edit) — every field optional, since a caller
+// only ever sends the ones it's actually changing (updateBookingDetails itself 422s if none of
+// these are present at all).
+const updateBookingDetailsValidation = [
+  body('pickup').optional({ checkFalsy: true }).isString().trim().notEmpty().withMessage('pickup must not be empty'),
+  body('drop').optional({ checkFalsy: true }).isString().trim().notEmpty().withMessage('drop must not be empty'),
+  body('truck_category').optional({ checkFalsy: true }).isString(),
+  body('material').optional({ checkFalsy: true }).isString().isLength({ max: 255 }),
+  body('weight').optional({ nullable: true }).isFloat({ min: 0 }).withMessage('weight must be a non-negative number'),
+  body('weight_unit').optional({ checkFalsy: true }).isString(),
+  body('quantity').optional({ nullable: true }).isInt({ min: 0 }).withMessage('quantity must be a non-negative integer'),
+  body('amount').optional({ nullable: true }).isFloat({ min: 1 }).withMessage('amount must be a positive number'),
+];
+
+module.exports = { createBookingValidation, quoteBookingValidation, updateBookingDetailsValidation };
