@@ -624,7 +624,7 @@ describe('route registration in app.js', () => {
       'healthRoutes', 'authRoutes', 'userRoutes', 'kycRoutes', 'bookingRoutes', 'pricingRoutes', 'vehicleRoutes',
       'brokerRoutes', 'configRoutes', 'jobRoutes', 'driverRequestRoutes', 'tripRoutes', 'paymentRoutes',
       'disputeRoutes', 'monthlyHiringRoutes', 'adminRoutes', 'chatRoutes', 'trackingRoutes', 'invoiceRoutes',
-      'biltyRoutes', 'clientPreferencesRoutes', 'webhookRoutes', 'legalPageRoutes', 'geofenceRoutes', 'walletRoutes',
+      'biltyRoutes', 'clientPreferencesRoutes', 'webhookRoutes', 'whatsappRoutes', 'legalPageRoutes', 'geofenceRoutes', 'walletRoutes',
       'payoutRoutes', 'postpaidBillRoutes', 'billingPartyRoutes', 'contactRoutes',
     ];
     assert.deepEqual(mounts.map((m) => m.name), [...expected, 'mechanicRoutes', 'logisticsRoutes']);
