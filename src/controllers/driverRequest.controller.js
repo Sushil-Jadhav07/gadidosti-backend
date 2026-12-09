@@ -321,7 +321,7 @@ const notifyWhatsappDriverAssigned = async (bookingId, trip) => {
 
   await getWhatsappProvider().sendTemplate({
     to: booking.client_phone,
-    templateName: 'wa_driver_assigned',
+    templateName: 'wa_driver_assigned_v2',
     components: [{
       type: 'body',
       parameters: [

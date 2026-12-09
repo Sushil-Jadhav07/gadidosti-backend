@@ -76,11 +76,14 @@ const BROKER_STATUS_MESSAGES = {
 // One concrete template per status (not one shared template with an open free-text variable) —
 // Meta's review flags a template whose entire body is "insert any text here" as high-risk for
 // smuggling marketing content under a Utility label, rejected regardless of wording.
+// 'delivered' is deliberately left out: the approved wa_status_delivered template's body text is
+// actually the cancellation message ("...has been cancelled...") — a content mixup on the Meta
+// side, not a code bug. Do not re-add it until that template's text is corrected and re-approved.
+// 'cancelled' is also handled separately below (wa_booking_cancelled takes 2 parameters, not the
+// single booking_number every other status template here takes).
 const WHATSAPP_STATUS_TEMPLATES = {
   picked_up: 'wa_status_picked_up',
   in_transit: 'wa_status_in_transit',
-  delivered: 'wa_status_delivered',
-  cancelled: 'wa_status_cancelled',
 };
 
 // Fire-and-forget — never let a WhatsApp/Meta hiccup block the status-update response a driver's
@@ -723,14 +726,16 @@ const updateTripStatus = async (req, res, next) => {
       }
 
       if (trip.booking_source === 'whatsapp' && trip.client_phone) {
-        // Single concrete template, only {{1}}=booking_number — same reasoning as
-        // WHATSAPP_STATUS_TEMPLATES above: a second open free-text variable here would hit the
-        // same Meta "looks like it could carry marketing content" rejection.
+        // wa_trip_completed takes 2 parameters — {{2}} is a fixed, Meta-approved line (not open
+        // free text), same payment-status branching as the in-app notification above.
         getWhatsappProvider().sendTemplate({
           to: trip.client_phone,
           templateName: 'wa_trip_completed',
           components: [{ type: 'body', parameters: [
             { type: 'text', text: trip.booking_number || '' },
+            { type: 'text', text: booking.payment_status === 'paid'
+              ? 'Your invoice and payment receipt are ready.'
+              : 'Your invoice is ready.' },
           ] }],
         }).catch((err) => logger.error(`WhatsApp completion message failed for trip ${id}: ${err.message}`));
       }
@@ -740,6 +745,20 @@ const updateTripStatus = async (req, res, next) => {
       const driverStillBusy = trip.driver_id && await TripModel.hasOtherActiveTrips(trip.driver_id, trip.id);
       if (trip.driver_id && !driverStillBusy) await DriverProfileModel.update(trip.driver_id, { status: 'available' });
       if (trip.truck_id && !driverStillBusy) await TruckModel.update(trip.truck_id, { status: 'available' });
+
+      // wa_booking_cancelled takes 2 parameters (unlike every other status template above, which
+      // take only booking_number) — {{2}} is a fixed, Meta-approved line of support text, not a
+      // real cancellation reason (nothing in this codebase captures one today).
+      if (trip.booking_source === 'whatsapp' && trip.client_phone) {
+        getWhatsappProvider().sendTemplate({
+          to: trip.client_phone,
+          templateName: 'wa_booking_cancelled',
+          components: [{ type: 'body', parameters: [
+            { type: 'text', text: trip.booking_number || '' },
+            { type: 'text', text: 'Please contact our support team if you have any questions.' },
+          ] }],
+        }).catch((err) => logger.error(`WhatsApp cancellation message failed for trip ${trip.id}: ${err.message}`));
+      }
     }
 
     // 'completed' is sent above, inside the isNewCompletion branch, where the final payment-
