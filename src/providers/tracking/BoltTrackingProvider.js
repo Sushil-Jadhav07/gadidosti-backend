@@ -9,6 +9,39 @@ const logger = require('../../utils/logger');
 const BASE_URL = 'https://pullapi-s1.track360.co.in/api/v1/auth/pull_api';
 const REQUEST_TIMEOUT_MS = 8000;
 
+// Roadcast's newer "v2" endpoints (Alerts, Immobilize — see
+// Roadcast_GadiDost_GPS_Pull_API_Guide.pdf, 9 Dec 2026) live on a separate beta host, with HTTP
+// Basic auth instead of query-string creds. No default: unset means these features stay in
+// their current safe fallback behavior (see tracking.controller.js). Only set once Roadcast
+// confirms beta/production access — and, for immobilize specifically, that it's enabled for
+// this account. Credentials default to the same BOLT_API_* creds per the guide ("same
+// credentials as the existing /pull_api"), overridable in case beta ever differs.
+const V2_BASE_URL = process.env.ROADCAST_V2_BASE_URL || null;
+const V2_USERNAME = process.env.ROADCAST_V2_USERNAME || process.env.BOLT_API_USERNAME;
+const V2_PASSWORD = process.env.ROADCAST_V2_PASSWORD || process.env.BOLT_API_PASSWORD;
+
+const getJsonV2 = async (path, { method = 'GET', body } = {}) => {
+  const url = `${V2_BASE_URL}${path}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method,
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json',
+        Authorization: 'Basic ' + Buffer.from(`${V2_USERNAME}:${V2_PASSWORD}`).toString('base64'),
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => null);
+    return { httpStatus: res.status, data };
+  } finally {
+    clearTimeout(timeout);
+  }
+};
+
 // The vendor's single-device lookups (by name or IMEI) return `data` as a one-element array
 // instead of a plain object — "all devices" doesn't have this quirk, only these two.
 const unwrapSingleDevice = (data) => (Array.isArray(data) ? data[0] || null : data || null);
@@ -86,6 +119,73 @@ class BoltTrackingProvider {
       return unwrapSingleDevice(data.data);
     } catch (err) {
       logger.error(`Bolt pull API (device by IMEI "${imei}") request failed: ${err.message}`);
+      return null;
+    }
+  }
+
+  // Whether the v2 (Alerts/Immobilize) endpoints are configured at all — callers use this to
+  // fall back to their current safe behavior (501 for immobilize, no merged alert types) rather
+  // than attempting a call with no base URL.
+  static v2Configured() {
+    return !!V2_BASE_URL;
+  }
+
+  // Native alerts for one IST day, across one or more IMEIs — adds types our own poll-diffing
+  // can never produce (geofence_in/out, harsh_braking, tamper, crash, etc). Returns null (not an
+  // empty array) on any failure, so callers can tell "no alerts" from "couldn't ask."
+  async getAlerts({ deviceImeis, date }) {
+    if (!V2_BASE_URL) return null;
+    try {
+      const qs = new URLSearchParams({ date, deviceImei: deviceImeis.join(',') });
+      const { httpStatus, data } = await getJsonV2(`/alerts?${qs}`);
+      if (httpStatus !== 200 || data?.status !== 'success') {
+        logger.warn(`Roadcast v2 alerts request failed: http=${httpStatus} status=${data?.status} message=${data?.message}`);
+        return null;
+      }
+      return Array.isArray(data.data) ? data.data : [];
+    } catch (err) {
+      logger.error(`Roadcast v2 alerts request failed: ${err.message}`);
+      return null;
+    }
+  }
+
+  // Safety-critical: sends a real engine cut/release command. Returns a plain result object
+  // (never throws for an expected vendor rejection) so the controller can map 403/409/502 to
+  // clear messages instead of a generic 500 — the guide's own error messages "are written for
+  // people."
+  async immobilize(imei, action) {
+    if (!V2_BASE_URL) {
+      return { ok: false, httpStatus: 501, message: 'Roadcast v2 (Immobilize) is not configured.' };
+    }
+    try {
+      const { httpStatus, data } = await getJsonV2(`/devices/${imei}/immobilize`, { method: 'POST', body: { action } });
+      // Same {status, data, message} envelope as every other v2 endpoint (section 2 of the
+      // guide) — the worked example in the guide just shows the inner `data` object, which has
+      // its own unrelated "status" field (e.g. "sent"), not to be confused with the envelope's.
+      if (httpStatus === 202 && data?.status === 'success') {
+        return { ok: true, httpStatus, commandId: data.data?.command_id, immobilized: data.data?.immobilized };
+      }
+      return { ok: false, httpStatus, message: data?.message || 'Immobilize command failed.' };
+    } catch (err) {
+      logger.error(`Roadcast v2 immobilize request failed for ${imei}: ${err.message}`);
+      return { ok: false, httpStatus: 502, message: 'Could not reach the GPS vendor.' };
+    }
+  }
+
+  // Current vendor-side status of past immobilize commands for one device — used for lazy,
+  // request-time reconciliation of our own still-'sent' rows (see
+  // tracking.controller.js's getImmobilizeHistory), not a poller.
+  async getImmobilizeHistory(imei) {
+    if (!V2_BASE_URL) return null;
+    try {
+      const { httpStatus, data } = await getJsonV2(`/devices/${imei}/immobilize/history`);
+      if (httpStatus !== 200 || data?.status !== 'success') {
+        logger.warn(`Roadcast v2 immobilize history request failed: http=${httpStatus} status=${data?.status}`);
+        return null;
+      }
+      return Array.isArray(data.data) ? data.data : [];
+    } catch (err) {
+      logger.error(`Roadcast v2 immobilize history request failed for ${imei}: ${err.message}`);
       return null;
     }
   }

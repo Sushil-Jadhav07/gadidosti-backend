@@ -340,17 +340,53 @@ const getTripReportForDevice = async (req, res, next) => {
   }
 };
 
+// Alert types our own poll-diffing in gpsPollSweep.js can never produce (no vendor history for
+// them on the old endpoint) — only ever sourced from Roadcast's native v2 /alerts endpoint. See
+// mergeVendorAlerts below.
+const VENDOR_ONLY_ALERT_TYPES = new Set([
+  'geofence_in', 'geofence_out', 'harsh_braking', 'tamper', 'power_off', 'power_restored',
+  'harsh_acceleration', 'harsh_cornering', 'crash', 'fatigue', 'door', 'parking', 'vibration',
+]);
+
+// Live read-through merge of vendor-native alert types alongside our own derived ones — not
+// persisted into gps_alerts (that table has no vendor-alert-id column and no unique constraint,
+// so storing these would need new dedup machinery this doesn't need; this is a report-style,
+// not-frequently-polled endpoint, same as the rest of this merge). No-op (returns `ours`
+// unchanged) when ROADCAST_V2_BASE_URL isn't configured.
+const mergeVendorAlerts = async (ours, imeis, dateStr) => {
+  if (!BoltTrackingProvider.v2Configured()) return ours;
+  const vendorRows = await provider.getAlerts({ deviceImeis: imeis, date: dateStr });
+  if (!vendorRows) return ours;
+
+  const extra = await Promise.all(
+    vendorRows
+      .filter((r) => VENDOR_ONLY_ALERT_TYPES.has(r.type))
+      .map(async (r) => {
+        const truck = await TruckModel.findByGpsImei(r.imei);
+        return {
+          imei: r.imei,
+          truckRegistration: truck?.registration || null,
+          type: r.type,
+          time: r.time,
+          location: { address: r.location?.address ?? null, lat: r.location?.lat ?? null, lng: r.location?.lng ?? null },
+          value: r.value ?? null,
+        };
+      })
+  );
+  return [...ours, ...extra].sort((a, b) => new Date(b.time) - new Date(a.time));
+};
+
 // ─── GET /api/tracking/alerts?date=YYYY-MM-DD ─────────────────────────────────
 const getAlerts = async (req, res, next) => {
   try {
-    const dateStr = req.query.date;
-    const dayStart = dateStr ? new Date(`${dateStr}T00:00:00+05:30`) : istDayStart();
+    const dateStr = req.query.date || istDateStr(istDayStart());
+    const dayStart = new Date(`${dateStr}T00:00:00+05:30`);
     if (Number.isNaN(dayStart.getTime())) return errorResponse(res, 422, 'Invalid date — expected YYYY-MM-DD');
     const dayEnd = new Date(dayStart.getTime() + 24 * 3600 * 1000 - 1);
 
     const imeis = await listAllowedImeis(req);
     const rows = await GpsAlertModel.findForImeisOnDate(imeis, dayStart, dayEnd);
-    const alerts = await Promise.all(rows.map(async (a) => {
+    const ours = await Promise.all(rows.map(async (a) => {
       const truck = await TruckModel.findByGpsImei(a.device_imei);
       return {
         imei: a.device_imei,
@@ -365,6 +401,7 @@ const getAlerts = async (req, res, next) => {
         value: a.value,
       };
     }));
+    const alerts = await mergeVendorAlerts(ours, imeis, dateStr);
     return successResponse(res, 200, 'Alerts fetched', { alerts });
   } catch (err) {
     next(err);
@@ -678,26 +715,46 @@ const setDeviceExpiry = async (req, res, next) => {
 };
 
 // ─── POST /api/tracking/devices/:imei/immobilize ──────────────────────────────
-// Admin/staff only (safety-critical, and the only roles with the full fleet in view). No
-// vendor command/relay API is integrated — see the migration comment and
-// GpsImmobilizeCommandModel — so this is deliberately NOT a success response; the request is
-// logged and the caller is told plainly that nothing was actually sent to the truck.
+// Admin/staff only (safety-critical, and the only roles with the full fleet in view).
+// ROADCAST_V2_BASE_URL unset (today's default) → unchanged: every request is logged as
+// 'failed' and the caller is told plainly that nothing was sent to the truck. Set → calls the
+// real vendor command API (BoltTrackingProvider.immobilize) and maps its result/rejection to a
+// real status instead.
 const requestImmobilize = async (req, res, next) => {
   try {
     const { imei } = req.params;
     const { action } = req.body;
     if (!['on', 'off'].includes(action)) return errorResponse(res, 422, 'action must be "on" or "off"');
 
-    const command = await GpsImmobilizeCommandModel.create({
-      deviceImei: imei, action, status: 'failed',
-      note: 'Vendor command/relay API is not yet integrated — this request was not sent to the device.',
-      sentBy: req.user.id,
-    });
-    await AuditLogModel.log({ userId: req.user.id, action: 'GPS_IMMOBILIZE_REQUESTED', entity: 'gps_immobilize_commands', entityId: command.id, meta: { imei, requested_action: action }, ipAddress: req.ip });
-    logger.warn(`Immobilize requested for ${imei} (${action}) by ${req.user.id} — NOT sent, no vendor command API integrated yet`);
+    if (!BoltTrackingProvider.v2Configured()) {
+      const command = await GpsImmobilizeCommandModel.create({
+        deviceImei: imei, action, status: 'failed',
+        note: 'Vendor command/relay API is not yet integrated — this request was not sent to the device.',
+        sentBy: req.user.id,
+      });
+      await AuditLogModel.log({ userId: req.user.id, action: 'GPS_IMMOBILIZE_REQUESTED', entity: 'gps_immobilize_commands', entityId: command.id, meta: { imei, requested_action: action }, ipAddress: req.ip });
+      logger.warn(`Immobilize requested for ${imei} (${action}) by ${req.user.id} — NOT sent, no vendor command API integrated yet`);
+      return errorResponse(res, 501, "Immobilize isn't connected to the GPS vendor yet — this truck's engine was NOT affected.", {
+        command_id: command.id, status: 'failed', sent_at: command.sent_at,
+      });
+    }
 
-    return errorResponse(res, 501, "Immobilize isn't connected to the GPS vendor yet — this truck's engine was NOT affected.", {
-      command_id: command.id, status: 'failed', sent_at: command.sent_at,
+    const result = await provider.immobilize(imei, action);
+    const command = await GpsImmobilizeCommandModel.create({
+      deviceImei: imei, action, status: result.ok ? 'sent' : 'failed',
+      note: result.ok ? null : result.message,
+      sentBy: req.user.id,
+      vendorCommandId: result.ok ? result.commandId : null,
+    });
+    await AuditLogModel.log({ userId: req.user.id, action: 'GPS_IMMOBILIZE_REQUESTED', entity: 'gps_immobilize_commands', entityId: command.id, meta: { imei, requested_action: action, vendor_ok: result.ok }, ipAddress: req.ip });
+
+    if (!result.ok) {
+      logger.warn(`Immobilize requested for ${imei} (${action}) by ${req.user.id} — vendor rejected: ${result.message}`);
+      return errorResponse(res, result.httpStatus || 502, result.message, { command_id: command.id, status: 'failed' });
+    }
+    logger.warn(`Immobilize ${action} SENT for ${imei} by ${req.user.id} (command ${command.id})`);
+    return successResponse(res, 200, 'Immobilize command sent', {
+      command_id: command.id, status: 'sent', immobilized: result.immobilized ?? null,
     });
   } catch (err) {
     next(err);
@@ -710,7 +767,21 @@ const getImmobilizeHistory = async (req, res, next) => {
     const { imei } = req.params;
     const allowedImeis = await getAllowedImeis(req);
     if (allowedImeis && !allowedImeis.has(imei)) return errorResponse(res, 404, 'Device not found');
-    const rows = await GpsImmobilizeCommandModel.findByImei(imei);
+
+    let rows = await GpsImmobilizeCommandModel.findByImei(imei);
+    // Lazy, request-time reconciliation: if the most recent command is still 'sent' (pending)
+    // and the vendor API is configured, ask it once for the real outcome before responding —
+    // not a cron, since immobilize is a rare, deliberate action, not a hot path.
+    const latest = rows[0];
+    if (latest?.status === 'sent' && latest?.vendor_command_id && BoltTrackingProvider.v2Configured()) {
+      const vendorHistory = await provider.getImmobilizeHistory(imei);
+      const match = vendorHistory?.find((h) => String(h.command_id) === String(latest.vendor_command_id));
+      if (match && match.status !== 'sent') {
+        await GpsImmobilizeCommandModel.updateStatus(latest.id, { status: match.status, confirmedAt: match.confirmed_at });
+        rows = await GpsImmobilizeCommandModel.findByImei(imei);
+      }
+    }
+
     return successResponse(res, 200, 'Immobilize history fetched', {
       history: rows.map((r) => ({
         command_id: r.id, action: r.action, status: r.status, by: r.sent_by_name || null,

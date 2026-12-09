@@ -6,11 +6,11 @@ const pool = require('../config/db');
 // already-built screen has something real to show, and so a genuine integration later only
 // needs to change where status gets set, not the schema or the history endpoint.
 class GpsImmobilizeCommandModel {
-  static async create({ deviceImei, action, status, note, sentBy }) {
+  static async create({ deviceImei, action, status, note, sentBy, vendorCommandId }) {
     const result = await pool.query(
-      `INSERT INTO gps_immobilize_commands (device_imei, action, status, note, sent_by)
-       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-      [deviceImei, action, status, note || null, sentBy || null]
+      `INSERT INTO gps_immobilize_commands (device_imei, action, status, note, sent_by, vendor_command_id)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [deviceImei, action, status, note || null, sentBy || null, vendorCommandId || null]
     );
     return result.rows[0];
   }
@@ -36,6 +36,17 @@ class GpsImmobilizeCommandModel {
       [imei, limit]
     );
     return result.rows;
+  }
+
+  // Request-time reconciliation (see getImmobilizeHistory) — updates a single row once the
+  // vendor's own /immobilize/history confirms or fails a still-'sent' command.
+  static async updateStatus(id, { status, confirmedAt }) {
+    const result = await pool.query(
+      `UPDATE gps_immobilize_commands SET status = $1, confirmed_at = COALESCE($2, confirmed_at)
+       WHERE id = $3 RETURNING *`,
+      [status, confirmedAt || null, id]
+    );
+    return result.rows[0] || null;
   }
 }
 

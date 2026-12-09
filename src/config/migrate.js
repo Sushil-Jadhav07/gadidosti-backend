@@ -1975,6 +1975,11 @@ const runMigrations = async (client) => {
         confirmed_at  TIMESTAMPTZ
       );
       CREATE INDEX IF NOT EXISTS idx_gps_immobilize_imei ON gps_immobilize_commands(device_imei, sent_at DESC);
+
+      -- Roadcast's own command id (e.g. "1842"), needed to match a still-'sent' row against
+      -- their /immobilize/history response for reconciliation — our own id (a UUID) is never
+      -- known to the vendor, so without this the two can never be correlated.
+      ALTER TABLE gps_immobilize_commands ADD COLUMN IF NOT EXISTS vendor_command_id TEXT;
     `);
 
     // ── WHATSAPP MESSAGE LOG ──
