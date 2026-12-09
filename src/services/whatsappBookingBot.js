@@ -89,6 +89,7 @@ const ASK_MATERIAL_BUTTON = 'Select Goods';
 const ASK_MATERIAL_OTHER = 'Please tell us what the goods are.';
 const ASK_NAME = '🙋 What name should we book this under?';
 const ASK_EMAIL = '📧 What\'s your email address? (optional — reply "skip" if you\'d rather not share one)';
+const ASK_PHONE = '📞 What\'s the best phone number to reach you on for this booking? Reply "same" to use this WhatsApp number.';
 const UNRECOGNIZED_REPLY = "Sorry, I didn't catch that — please reply with text, or share a location using the 📎 attachment icon.";
 const NO_BOOKING_FOUND = "You don't have any bookings with us yet. Want to book a truck? Just say \"Book a truck\".";
 
@@ -151,6 +152,7 @@ const sendRecap = async (to, data) => provider().sendButtons({
     `📦 Goods: ${data.material}\n` +
     `🙋 Name: ${data.name}\n` +
     (data.email ? `📧 Email: ${data.email}\n` : '') +
+    `📞 Contact Number: ${data.contactPhone}\n` +
     '\n' +
     "Our team will contact you shortly to confirm pricing and arrange a driver.",
   buttons: [
@@ -206,11 +208,14 @@ const createLeadBooking = async (phone, data) => {
   });
 
   const pinNote = data.pickupLat != null && data.dropLat != null ? ' (exact pins shared for both ends)' : '';
+  // Only called out separately when it differs from the WhatsApp sender's own number — e.g.
+  // someone booking on a company phone but giving the actual on-ground contact's number.
+  const altContactNote = data.contactPhone && data.contactPhone !== phone ? ` Contact number for this booking: ${data.contactPhone}.` : '';
   const { users: admins } = await UserModel.findAll({ role: 'admin', limit: 100 });
   await Promise.all((admins || []).map((admin) => NotificationModel.create({
     userId: admin.id,
     title: 'New WhatsApp booking lead',
-    message: `${data.name} (${phone}) requested a truck via WhatsApp — ${data.pickup} to ${data.drop}, ${TRUCK_LABEL[data.truckCategory] || data.truckCategory}${pinNote}. No KYC/pricing done yet — needs a manual follow-up call.`,
+    message: `${data.name} (${phone}) requested a truck via WhatsApp — ${data.pickup} to ${data.drop}, ${TRUCK_LABEL[data.truckCategory] || data.truckCategory}${pinNote}.${altContactNote} No KYC/pricing done yet — needs a manual follow-up call.`,
     type: 'booking',
     meta: { booking_id: booking.id },
   })));
@@ -382,7 +387,7 @@ const handleIncomingMessage = async (message) => {
       if (existingClient) {
         await WhatsappConversationModel.save(phone, {
           step: 'awaiting_pickup',
-          data: { name: existingClient.name, email: existingClient.email || null, registered: true },
+          data: { name: existingClient.name, email: existingClient.email || null, contactPhone: phone, registered: true },
         });
         await provider().sendText({
           to: phone,
@@ -485,7 +490,26 @@ const handleIncomingMessage = async (message) => {
           }
           email = raw;
         }
-        const updated = await WhatsappConversationModel.save(phone, { step: 'awaiting_confirmation', data: { email } });
+        await WhatsappConversationModel.save(phone, { step: 'awaiting_phone', data: { email } });
+        await provider().sendText({ to: phone, body: ASK_PHONE });
+        return;
+      }
+
+      case 'awaiting_phone': {
+        if (incoming.kind !== 'text') { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
+        const raw = incoming.value.trim();
+        let contactPhone;
+        if (raw.toLowerCase() === 'same') {
+          contactPhone = phone;
+        } else {
+          const digits = raw.replace(/[^\d]/g, '');
+          if (digits.length < 7 || digits.length > 15) {
+            await provider().sendText({ to: phone, body: 'That doesn\'t look like a valid phone number — please enter a valid number, or reply "same" to use this WhatsApp number.' });
+            return;
+          }
+          contactPhone = digits;
+        }
+        const updated = await WhatsappConversationModel.save(phone, { step: 'awaiting_confirmation', data: { contactPhone } });
         await sendRecap(phone, updated.data);
         return;
       }
@@ -497,7 +521,7 @@ const handleIncomingMessage = async (message) => {
           const existingClient = await findRegisteredClient(phone);
           if (existingClient) {
             await WhatsappConversationModel.save(phone, {
-              data: { name: existingClient.name, email: existingClient.email || null, registered: true },
+              data: { name: existingClient.name, email: existingClient.email || null, contactPhone: phone, registered: true },
             });
           }
           await provider().sendText({ to: phone, body: RESTART_PROMPT });
