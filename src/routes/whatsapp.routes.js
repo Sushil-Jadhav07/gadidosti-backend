@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 
-const { verifyWhatsappWebhook, receiveWhatsappWebhook, listWhatsappConversations, getWhatsappConversation } = require('../controllers/whatsapp.controller');
+const { verifyWhatsappWebhook, receiveWhatsappWebhook, listWhatsappConversations, getWhatsappConversation, sendWhatsappMessage } = require('../controllers/whatsapp.controller');
 const { authenticate, authorize, requireAdminPage } = require('../middleware/auth.middleware');
 
 /**
@@ -87,5 +87,44 @@ router.get('/admin/whatsapp/conversations', authenticate, authorize('admin', 'st
  *             schema: { $ref: '#/components/schemas/ErrorResponse' }
  */
 router.get('/admin/whatsapp/conversations/:phone', authenticate, authorize('admin', 'staff'), requireAdminPage('support'), getWhatsappConversation);
+
+/**
+ * @swagger
+ * /api/admin/whatsapp/conversations/{phone}/messages:
+ *   post:
+ *     tags: [WhatsApp]
+ *     summary: Reply to a customer directly from the admin WhatsApp page (admin/staff with 'support')
+ *     description: |
+ *       Plain text send, independent of the bot's own conversation state. Only reliably delivers
+ *       within WhatsApp's 24h customer-service window since the customer's last message.
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: phone
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [body]
+ *             properties:
+ *               body: { type: string }
+ *     responses:
+ *       200:
+ *         description: Message sent
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/SuccessResponse' }
+ *       502:
+ *         description: Failed to send (e.g. outside the 24h window)
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/ErrorResponse' }
+ */
+router.post('/admin/whatsapp/conversations/:phone/messages', authenticate, authorize('admin', 'staff'), requireAdminPage('support'), sendWhatsappMessage);
 
 module.exports = router;

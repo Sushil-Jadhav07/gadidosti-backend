@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const logger = require('../utils/logger');
 const { handleIncomingMessage, readIncoming } = require('../services/whatsappBookingBot');
+const { getWhatsappProvider } = require('../providers/whatsapp');
 const WhatsappMessageModel = require('../models/whatsappMessage.model');
 const { successResponse, errorResponse } = require('../utils/response');
 
@@ -109,4 +110,31 @@ const getWhatsappConversation = async (req, res, next) => {
   }
 };
 
-module.exports = { verifyWhatsappWebhook, receiveWhatsappWebhook, listWhatsappConversations, getWhatsappConversation };
+// ─── POST /api/admin/whatsapp/conversations/:phone/messages ───────────────────
+// Lets admin/support staff reply to the customer directly from this page, same as a human
+// support agent texting them — independent of the bot's own state machine (never touches
+// whatsapp_conversations). Plain sendText, so it only reliably delivers within WhatsApp's 24h
+// customer-service window since the customer's last message — fine for an active conversation
+// like the one this page is always opened from, but not a general-purpose outbound channel.
+// Already auto-logged to whatsapp_messages by the provider's own logging wrapper, same as every
+// other outbound send — nothing extra to do here for that.
+const sendWhatsappMessage = async (req, res, next) => {
+  try {
+    const { phone } = req.params;
+    const { body } = req.body;
+    if (!body || !String(body).trim()) return errorResponse(res, 422, 'body is required');
+
+    const result = await getWhatsappProvider().sendText({
+      to: phone, body: String(body).trim(),
+      adminMeta: { sentByAdmin: true, adminName: req.user?.name || null },
+    });
+    if (!result?.success) {
+      return errorResponse(res, 502, result?.error || 'Failed to send WhatsApp message — the customer may be outside the 24-hour reply window.');
+    }
+    return successResponse(res, 200, 'Message sent');
+  } catch (err) {
+    next(err);
+  }
+};
+
+module.exports = { verifyWhatsappWebhook, receiveWhatsappWebhook, listWhatsappConversations, getWhatsappConversation, sendWhatsappMessage };

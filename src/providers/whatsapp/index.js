@@ -26,8 +26,12 @@ const withMessageLogging = (provider) => {
     wrapped[method] = async (args) => {
       const result = await provider[method](args);
       const { messageType, body, extra } = summarizeSend(method, args);
+      // adminMeta: an optional extra tag a caller can pass alongside the normal args (e.g.
+      // whatsapp.controller.js's sendWhatsappMessage sets { sentByAdmin, adminName }) — ignored
+      // by every real provider method (they only ever destructure their own known fields), only
+      // read here to distinguish a human admin's reply from the bot's own sends in the log.
       WhatsappMessageModel.logOutbound({
-        phone: args.to, messageType, body, meta: { ...extra, success: result?.success ?? null },
+        phone: args.to, messageType, body, meta: { ...extra, ...args.adminMeta, success: result?.success ?? null },
       }).catch((err) => logger.warn(`whatsapp_messages: failed to log outbound ${method} to ${args.to}: ${err.message}`));
       return result;
     };
