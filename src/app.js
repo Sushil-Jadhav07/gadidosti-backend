@@ -74,9 +74,12 @@ app.get('/.well-known/assetlinks.json', (req, res) => {
         ],
       },
     },
-    // Second Android app, Gadidost Partner (drivers/brokers) — same DigiLocker KYC return link
-    // needs to open this app too. One more fingerprint to follow once the app exists in Play
-    // Console; append it to this same array, don't replace these two.
+    // Second Android app, Gadidost Partner (drivers/brokers). The original 2 fingerprints are
+    // the upload-key certs; the 3 added below are Play's own app-signing-key certs (+ its
+    // transitive legacy ones) — needed because an app installed from the Play Store is signed
+    // with Play's app signing key, not the developer's upload key, so without these Android App
+    // Link verification silently fails and the DigiLocker return link opens in a browser instead
+    // of the app. Keep all 5 — don't replace the original 2.
     {
       relation: ['delegate_permission/common.handle_all_urls'],
       target: {
@@ -85,6 +88,9 @@ app.get('/.well-known/assetlinks.json', (req, res) => {
         sha256_cert_fingerprints: [
           'BA:A3:BE:08:29:3C:CB:AA:8D:B7:29:D6:5F:76:80:17:4F:15:8B:2B:C6:49:21:4A:4C:02:DB:B8:5D:20:CF:23',
           '01:79:0D:9D:1C:66:13:67:0A:6B:54:02:B2:AE:BE:D0:9F:0B:0A:D3:46:78:5F:0C:B5:47:33:0B:16:BC:A9:96',
+          'FE:7E:4E:8E:EA:B9:9D:93:3E:AA:16:03:E8:40:05:EB:01:49:69:EA:DB:95:70:95:CB:89:36:FF:7C:5D:BA:29',
+          'B7:45:D5:30:AB:62:BE:B4:5C:62:81:86:62:A6:52:72:36:17:75:3D:DE:51:3C:30:52:B1:63:E8:B1:19:16:67',
+          'F3:59:55:26:3C:74:A2:9E:7C:1D:02:61:93:4A:0D:4C:33:24:44:A2:B3:D3:69:E9:CA:3A:33:C1:DE:01:EC:01',
         ],
       },
     },
