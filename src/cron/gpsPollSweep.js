@@ -80,11 +80,11 @@ const pollOnce = async () => {
     const ignition = toBool(device.ignition);
     const externalPower = toBool(device.external_power);
     const batteryLevel = toNumber(device.batteryLevel);
-    // Unconfirmed unit — a live sample showed values like 34,094,685.91, too large to
-    // plausibly be km for a normal truck's lifetime odometer. Stored as-is for now; if the
-    // GPS owner app's odometer/today_km figures look ~1000x too large once this is live,
-    // this is almost certainly meters and needs a /1000 here.
-    const odometerKm = toNumber(device.totalDistance);
+    // totalDistance is in meters, not km — confirmed against Roadcast's own Dec 2026 pull-API
+    // guide, whose worked example for this same vendor account/IMEI gives odometer (km) and
+    // today_km figures that match our raw totalDistance/daily_distance divided by 1000.
+    const totalDistanceM = toNumber(device.totalDistance);
+    const odometerKm = totalDistanceM != null ? totalDistanceM / 1000 : null;
     const alarmRaw = device.alarm;
     const alarm = alarmRaw && alarmRaw !== 'null' ? String(alarmRaw) : null;
 

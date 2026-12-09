@@ -68,8 +68,8 @@ const withLinkedTruck = async (device) => {
     // against the real account — every device returned '' for both) — only surface a real number.
     const fuelRaw = device.fuel !== '' && device.fuel != null ? device.fuel : device.soc;
     const fuelPct = fuelRaw !== '' && fuelRaw != null && Number.isFinite(Number(fuelRaw)) ? Math.round(Number(fuelRaw)) : null;
-    // totalDistance's unit is unconfirmed (see gpsPollSweep.js) — surfaced as-is here too, same caveat.
-    const odometer = Number.isFinite(Number(device.totalDistance)) ? Math.round(Number(device.totalDistance)) : null;
+    // totalDistance is in meters, not km — see gpsPollSweep.js for how this was confirmed.
+    const odometer = Number.isFinite(Number(device.totalDistance)) ? Math.round(Number(device.totalDistance) / 1000) : null;
 
     return {
       ...device,
