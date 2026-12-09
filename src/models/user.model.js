@@ -1,6 +1,19 @@
 const pool = require('../config/db');
 
 class UserModel {
+  // Active staff accounts specifically granted one page_permissions entry — e.g. WhatsApp
+  // "Talk to Support" notifications only going to admins + whichever staff have been granted
+  // the 'support' permission via Users.jsx's existing page-access editor (not a full admin
+  // dashboard page, just reused as a plain permission flag — see adminPages.js).
+  static async findStaffWithPagePermission(pageKey) {
+    const result = await pool.query(
+      `SELECT id, name, phone FROM users
+       WHERE role = 'staff' AND status <> 'inactive' AND page_permissions @> $1::jsonb`,
+      [JSON.stringify([pageKey])]
+    );
+    return result.rows;
+  }
+
   // Create admin user (active + verified immediately, no OTP needed)
   static async createAdmin({ name, email, phone, passwordHash, role = 'admin' }) {
     const result = await pool.query(

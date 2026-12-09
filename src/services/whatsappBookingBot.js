@@ -288,9 +288,17 @@ const finalizeSupportRequest = async (phone, issueText) => {
     if (bookings?.[0]) context += ` Latest booking: #${bookings[0].booking_number} (${STATUS_LABELS[bookings[0].status] || bookings[0].status}).`;
   }
 
-  const { users: admins } = await UserModel.findAll({ role: 'admin', limit: 100 });
-  await Promise.all((admins || []).map((admin) => NotificationModel.create({
-    userId: admin.id,
+  // Admins always see everything, same as every other WhatsApp notification — plus whichever
+  // staff have specifically been granted the 'support' permission (Users.jsx's page-access
+  // editor), who otherwise get none of these at all. Scoped to just this notification, not
+  // booking leads/pricing-needed alerts, which stay admin-only.
+  const [{ users: admins }, supportStaff] = await Promise.all([
+    UserModel.findAll({ role: 'admin', limit: 100 }),
+    UserModel.findStaffWithPagePermission('support'),
+  ]);
+  const recipients = [...(admins || []), ...supportStaff];
+  await Promise.all(recipients.map((recipient) => NotificationModel.create({
+    userId: recipient.id,
     title: 'WhatsApp support request',
     message: `${phone} needs help via WhatsApp: "${issueText}".${context} Please call them back.`,
     type: 'support',
