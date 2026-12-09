@@ -97,15 +97,27 @@ const provider = () => getWhatsappProvider();
 
 // Very small keyword router for the four WhatsApp Icebreakers/Commands configured in Meta
 // Business Manager — these just send their label text as a plain message, so this is the only
-// place that text is ever interpreted. 'book' is the fallback for anything unmatched (including
-// a plain "Hi"), preserving the original behavior of every first message starting a booking.
+// place that text is ever interpreted. A generic/unrecognized first message (a plain "Hi",
+// anything that doesn't match a keyword) returns 'menu' — rather than silently assuming
+// 'book' and launching straight into the pickup question — so the customer picks explicitly
+// from a list of the same 4 options instead.
 const detectIntent = (text) => {
   const t = (text || '').toLowerCase();
   if (t.includes('track')) return 'track';
   if (t.includes('support') || t.includes('help')) return 'support';
   if (t.includes('price') || t.includes('estimate') || t.includes('quote')) return 'quote';
-  return 'book';
+  if (t.includes('book')) return 'book';
+  return 'menu';
 };
+
+const MENU_BODY = "👋 Hi! Welcome to GadiDost. What would you like to do?";
+const MENU_BUTTON = 'Choose an option';
+const MENU_ROWS = [
+  { id: 'menu_book', title: '📦 Book a truck' },
+  { id: 'menu_quote', title: '💰 Get a price estimate' },
+  { id: 'menu_track', title: '📍 Track my shipment' },
+  { id: 'menu_support', title: '🤙 Talk to support' },
+];
 
 // Reads whatever a WhatsApp message actually carries — free text, a tap on a button/list reply,
 // or a shared location pin — as one normalized shape. null for anything else this bot doesn't
@@ -351,6 +363,37 @@ const tryHandlePodReply = async (phone, message) => {
   return true;
 };
 
+// A brand-new booking request — reset() is a harmless no-op on an already-fresh conversation
+// row (defaults are already step='awaiting_pickup'/data={}), so this needs no `created` flag;
+// called both directly (intent='book' matched on the opening message) and from the menu-choice
+// handler below (customer tapped "📦 Book a truck" after seeing the menu).
+const startBookingIntent = async (phone) => {
+  await WhatsappConversationModel.reset(phone);
+  const existingClient = await findRegisteredClient(phone);
+  if (existingClient) {
+    await WhatsappConversationModel.save(phone, {
+      step: 'awaiting_pickup',
+      data: { name: existingClient.name, email: existingClient.email || null, contactPhone: phone, registered: true },
+    });
+    await provider().sendText({
+      to: phone,
+      body: `👋 Welcome back, ${existingClient.name}! Let's get your truck booked.\n\n${askLocationText('pickup')}`,
+    });
+  } else {
+    await provider().sendText({ to: phone, body: GREETING });
+  }
+};
+
+const startQuoteIntent = async (phone) => {
+  await WhatsappConversationModel.save(phone, { step: 'quote_awaiting_pickup', data: {} });
+  await provider().sendText({ to: phone, body: QUOTE_GREETING });
+};
+
+const sendMenu = async (phone) => {
+  await WhatsappConversationModel.save(phone, { step: 'awaiting_menu_choice', data: {} });
+  await provider().sendList({ to: phone, body: MENU_BODY, buttonText: MENU_BUTTON, rows: MENU_ROWS });
+};
+
 const handleIncomingMessage = async (message) => {
   const phone = message.from;
   if (!phone) return;
@@ -376,26 +419,16 @@ const handleIncomingMessage = async (message) => {
         return;
       }
       if (intent === 'quote') {
-        await WhatsappConversationModel.save(phone, { step: 'quote_awaiting_pickup', data: {} });
-        await provider().sendText({ to: phone, body: QUOTE_GREETING });
+        await startQuoteIntent(phone);
+        return;
+      }
+      if (intent === 'book') {
+        await startBookingIntent(phone);
         return;
       }
 
-      // Default/'book' intent — a brand-new booking request.
-      if (!created) await WhatsappConversationModel.reset(phone);
-      const existingClient = await findRegisteredClient(phone);
-      if (existingClient) {
-        await WhatsappConversationModel.save(phone, {
-          step: 'awaiting_pickup',
-          data: { name: existingClient.name, email: existingClient.email || null, contactPhone: phone, registered: true },
-        });
-        await provider().sendText({
-          to: phone,
-          body: `👋 Welcome back, ${existingClient.name}! Let's get your truck booked.\n\n${askLocationText('pickup')}`,
-        });
-      } else {
-        await provider().sendText({ to: phone, body: GREETING });
-      }
+      // Unrecognized opening message (a plain "Hi", etc.) — show the menu instead of guessing.
+      await sendMenu(phone);
       return;
     }
 
@@ -406,6 +439,19 @@ const handleIncomingMessage = async (message) => {
     }
 
     switch (conversation.step) {
+      case 'awaiting_menu_choice': {
+        if (incoming.kind !== 'reply') {
+          await provider().sendList({ to: phone, body: `Please pick one from the list.\n\n${MENU_BODY}`, buttonText: MENU_BUTTON, rows: MENU_ROWS });
+          return;
+        }
+        if (incoming.id === 'menu_track') { await handleTrackShipment(phone); await WhatsappConversationModel.save(phone, { step: 'completed', data: {} }); return; }
+        if (incoming.id === 'menu_support') { await handleTalkToSupport(phone); await WhatsappConversationModel.save(phone, { step: 'completed', data: {} }); return; }
+        if (incoming.id === 'menu_quote') { await startQuoteIntent(phone); return; }
+        if (incoming.id === 'menu_book') { await startBookingIntent(phone); return; }
+        await provider().sendList({ to: phone, body: `Please pick one from the list.\n\n${MENU_BODY}`, buttonText: MENU_BUTTON, rows: MENU_ROWS });
+        return;
+      }
+
       case 'awaiting_pickup': {
         const location = readLocationAnswer(incoming);
         if (!location) { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
