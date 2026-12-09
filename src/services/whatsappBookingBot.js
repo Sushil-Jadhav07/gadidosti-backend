@@ -668,4 +668,4 @@ const handleIncomingMessage = async (message) => {
   }
 };
 
-module.exports = { handleIncomingMessage, TRUCK_OPTIONS, MATERIAL_OPTIONS };
+module.exports = { handleIncomingMessage, readIncoming, TRUCK_OPTIONS, MATERIAL_OPTIONS };

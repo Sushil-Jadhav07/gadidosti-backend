@@ -1977,6 +1977,25 @@ const runMigrations = async (client) => {
       CREATE INDEX IF NOT EXISTS idx_gps_immobilize_imei ON gps_immobilize_commands(device_imei, sent_at DESC);
     `);
 
+    // ── WHATSAPP MESSAGE LOG ──
+    // whatsapp_conversations only ever held in-progress booking DATA (merged/overwritten per
+    // step), never a transcript — there was no way to see what a customer actually said. This is
+    // the real message-by-message log, written on every inbound webhook delivery and every
+    // outbound send (see providers/whatsapp/index.js's logging wrapper), powering the admin
+    // "WhatsApp" page's conversation list + full chat history view.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS whatsapp_messages (
+        id            UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        phone         TEXT NOT NULL,
+        direction     TEXT NOT NULL,
+        message_type  TEXT,
+        body          TEXT,
+        meta          JSONB,
+        created_at    TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_phone_time ON whatsapp_messages(phone, created_at);
+    `);
+
     console.log('✅ Migrations complete!');
   } catch (err) {
     console.error('❌ Migration failed:', err.message);

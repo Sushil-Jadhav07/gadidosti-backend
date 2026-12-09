@@ -1,6 +1,19 @@
 const crypto = require('crypto');
 const logger = require('../utils/logger');
-const { handleIncomingMessage } = require('../services/whatsappBookingBot');
+const { handleIncomingMessage, readIncoming } = require('../services/whatsappBookingBot');
+const WhatsappMessageModel = require('../models/whatsappMessage.model');
+const { successResponse, errorResponse } = require('../utils/response');
+
+// A readable one-line body for the inbound log — mirrors readIncoming's own shape (text/reply/
+// location) rather than duplicating that parsing here.
+const summarizeInbound = (message) => {
+  const incoming = readIncoming(message);
+  if (!incoming) return { messageType: message.type, body: null };
+  if (incoming.kind === 'text') return { messageType: 'text', body: incoming.value };
+  if (incoming.kind === 'reply') return { messageType: 'interactive_reply', body: incoming.title || incoming.id };
+  if (incoming.kind === 'location') return { messageType: 'location', body: incoming.label };
+  return { messageType: message.type, body: null };
+};
 
 // ─── GET /api/webhooks/whatsapp ──────────────────────────────────────────────
 // Meta's one-time verification handshake — run every time the Callback URL is (re)saved under
@@ -60,6 +73,9 @@ const receiveWhatsappWebhook = (req, res) => {
       const value = change.value || {};
       (value.messages || []).forEach((m) => {
         logger.info(`WhatsApp message received from ${m.from} (type=${m.type}, id=${m.id})`);
+        const { messageType, body } = summarizeInbound(m);
+        WhatsappMessageModel.logInbound({ phone: m.from, messageType, body, meta: m })
+          .catch((err) => logger.warn(`whatsapp_messages: failed to log inbound from ${m.from}: ${err.message}`));
         handleIncomingMessage(m).catch((err) => logger.error(`whatsappBookingBot threw for ${m.from}: ${err.message}`));
       });
       (value.statuses || []).forEach((s) => {
@@ -69,4 +85,28 @@ const receiveWhatsappWebhook = (req, res) => {
   }
 };
 
-module.exports = { verifyWhatsappWebhook, receiveWhatsappWebhook };
+// ─── GET /api/admin/whatsapp/conversations?search= ────────────────────────────
+// Every phone number that's ever messaged the bot, newest activity first — the admin "WhatsApp"
+// page's list view. gated to admin/staff-with-'support' via the route (requireAdminPage).
+const listWhatsappConversations = async (req, res, next) => {
+  try {
+    const conversations = await WhatsappMessageModel.listConversations({ search: req.query.search, limit: 200 });
+    return successResponse(res, 200, 'Conversations fetched', { conversations });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/admin/whatsapp/conversations/:phone ─────────────────────────────
+// Full message-by-message transcript for one phone, oldest first.
+const getWhatsappConversation = async (req, res, next) => {
+  try {
+    const messages = await WhatsappMessageModel.findByPhone(req.params.phone);
+    if (!messages.length) return errorResponse(res, 404, 'No messages found for this number');
+    return successResponse(res, 200, 'Conversation fetched', { phone: req.params.phone, messages });
+  } catch (err) {
+    next(err);
+  }
+};
+
+module.exports = { verifyWhatsappWebhook, receiveWhatsappWebhook, listWhatsappConversations, getWhatsappConversation };

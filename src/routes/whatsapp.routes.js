@@ -1,7 +1,8 @@
 const express = require('express');
 const router = express.Router();
 
-const { verifyWhatsappWebhook, receiveWhatsappWebhook } = require('../controllers/whatsapp.controller');
+const { verifyWhatsappWebhook, receiveWhatsappWebhook, listWhatsappConversations, getWhatsappConversation } = require('../controllers/whatsapp.controller');
+const { authenticate, authorize, requireAdminPage } = require('../middleware/auth.middleware');
 
 /**
  * @swagger
@@ -38,5 +39,53 @@ const { verifyWhatsappWebhook, receiveWhatsappWebhook } = require('../controller
  */
 router.get('/webhooks/whatsapp', verifyWhatsappWebhook);
 router.post('/webhooks/whatsapp', receiveWhatsappWebhook);
+
+/**
+ * @swagger
+ * /api/admin/whatsapp/conversations:
+ *   get:
+ *     tags: [WhatsApp]
+ *     summary: Every phone number that's messaged the bot, newest activity first (admin/staff with 'support')
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: search
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Conversations fetched
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/SuccessResponse' }
+ */
+router.get('/admin/whatsapp/conversations', authenticate, authorize('admin', 'staff'), requireAdminPage('support'), listWhatsappConversations);
+
+/**
+ * @swagger
+ * /api/admin/whatsapp/conversations/{phone}:
+ *   get:
+ *     tags: [WhatsApp]
+ *     summary: Full message transcript for one phone number, oldest first (admin/staff with 'support')
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: phone
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Conversation fetched
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/SuccessResponse' }
+ *       404:
+ *         description: No messages found for this number
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/ErrorResponse' }
+ */
+router.get('/admin/whatsapp/conversations/:phone', authenticate, authorize('admin', 'staff'), requireAdminPage('support'), getWhatsappConversation);
 
 module.exports = router;
