@@ -716,17 +716,17 @@ const setDeviceExpiry = async (req, res, next) => {
 
 // ─── POST /api/tracking/devices/:imei/immobilize ──────────────────────────────
 // Admin/staff only (safety-critical, and the only roles with the full fleet in view).
-// ROADCAST_V2_BASE_URL unset (today's default) → unchanged: every request is logged as
-// 'failed' and the caller is told plainly that nothing was sent to the truck. Set → calls the
-// real vendor command API (BoltTrackingProvider.immobilize) and maps its result/rejection to a
-// real status instead.
+// Deliberately gated separately from ROADCAST_V2_BASE_URL/v2Configured() (which Alerts alone
+// relies on) — this is a real engine-cut command, not a read, so GPS_IMMOBILIZE_ENABLED must
+// ALSO be explicitly set to 'true'. Flipping on v2 for Alerts must never silently arm this
+// button before Roadcast has confirmed immobilize is actually enabled for this account.
 const requestImmobilize = async (req, res, next) => {
   try {
     const { imei } = req.params;
     const { action } = req.body;
     if (!['on', 'off'].includes(action)) return errorResponse(res, 422, 'action must be "on" or "off"');
 
-    if (!BoltTrackingProvider.v2Configured()) {
+    if (!BoltTrackingProvider.v2Configured() || process.env.GPS_IMMOBILIZE_ENABLED !== 'true') {
       const command = await GpsImmobilizeCommandModel.create({
         deviceImei: imei, action, status: 'failed',
         note: 'Vendor command/relay API is not yet integrated — this request was not sent to the device.',
