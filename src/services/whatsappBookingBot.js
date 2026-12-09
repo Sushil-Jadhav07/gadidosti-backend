@@ -69,6 +69,18 @@ const STATUS_LABELS = {
   no_broker_available: 'No Driver Available Yet',
 };
 
+// Friendlier than the raw payment_status enum value — used by "Track my shipment"'s richer
+// booking-details reply, folding "what's my status" and "what are my booking details" into one
+// answer rather than a separate menu item for each.
+const PAYMENT_STATUS_LABELS = {
+  paid: 'Paid',
+  pending: 'Payment Pending',
+  partial: 'Partially Paid',
+  to_be_billed: 'To Be Billed',
+  billed: 'Billed',
+  refunded: 'Refunded',
+};
+
 // Shared pickup/drop prompt text — same question shape either way, just the label swapped.
 function askLocationText(which) {
   const label = which === 'pickup' ? 'pickup location' : 'drop location';
@@ -251,13 +263,23 @@ const handleTrackShipment = async (phone) => {
   const driverLine = booking.driver_name
     ? `🚚 Driver: ${booking.driver_name}${booking.driver_phone ? ` (${booking.driver_phone})` : ''}\n`
     : '🚚 Driver: not assigned yet\n';
+  const amountLine = booking.amount != null
+    ? `💰 Amount: ₹${booking.amount} (${PAYMENT_STATUS_LABELS[booking.payment_status] || booking.payment_status})\n`
+    : '💰 Amount: to be priced by our team\n';
+  const bookedOn = booking.created_at
+    ? new Date(booking.created_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+    : null;
   await provider().sendText({
     to: phone,
     body:
       `📦 Booking #${booking.booking_number}\n` +
       `Status: ${STATUS_LABELS[booking.status] || booking.status}\n` +
       `📍 ${booking.pickup_location} → ${booking.drop_location}\n` +
-      driverLine,
+      `🚛 Truck: ${booking.truck_type || booking.truck_category}\n` +
+      `📦 Goods: ${booking.material || '—'}\n` +
+      amountLine +
+      driverLine +
+      (bookedOn ? `📅 Booked on: ${bookedOn}\n` : ''),
   });
 };
 
