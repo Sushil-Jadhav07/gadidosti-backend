@@ -426,6 +426,19 @@ const handleIncomingMessage = async (message) => {
   if (!phone) return;
 
   try {
+    // An admin actively replying by hand from the WhatsApp admin page takes full control —
+    // checked before anything else, including the POD confirm/reject intercept below. Without
+    // this, the bot kept processing every inbound message even mid-human-conversation, and a
+    // customer's free-text reply to an admin's own question could accidentally match a bot
+    // keyword (e.g. "booking id" contains "book") and hijack the chat into a fresh auto-flow.
+    // The message itself is still logged by the webhook controller regardless — only the bot's
+    // own reactions are skipped here.
+    const existingConversation = await WhatsappConversationModel.findByPhone(phone);
+    if (existingConversation?.handled_by_admin) {
+      logger.info(`whatsappBookingBot: ${phone} is being handled by admin — skipping bot processing`);
+      return;
+    }
+
     if (await tryHandlePodReply(phone, message)) return;
 
     const { conversation, created } = await WhatsappConversationModel.findOrCreate(phone);

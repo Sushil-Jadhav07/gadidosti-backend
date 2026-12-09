@@ -54,6 +54,36 @@ class WhatsappConversationModel {
     );
     return result.rows[0] || null;
   }
+
+  // Pauses the bot entirely for this phone — whatsappBookingBot.js's handleIncomingMessage
+  // checks this before anything else. Upserts (not just update) so an admin can take over a
+  // phone that's never messaged the bot at all. Existing step/data is left untouched — pausing
+  // doesn't erase whatever the bot had already collected.
+  static async takeOver(phone, userId) {
+    const result = await pool.query(
+      `INSERT INTO whatsapp_conversations (phone, handled_by_admin, handled_by_user_id, handled_at)
+       VALUES ($1, true, $2, NOW())
+       ON CONFLICT (phone) DO UPDATE SET handled_by_admin = true, handled_by_user_id = $2, handled_at = NOW(), updated_at = NOW()
+       RETURNING *`,
+      [phone, userId]
+    );
+    return result.rows[0];
+  }
+
+  // Hands control back to the bot — also resets to a clean slate (same as reset()) so the next
+  // customer message starts a fresh flow rather than resuming a step from before the takeover; a
+  // human conversation and the bot's own scripted flow shouldn't be stitched together.
+  static async release(phone) {
+    const result = await pool.query(
+      `UPDATE whatsapp_conversations
+       SET handled_by_admin = false, handled_by_user_id = NULL, handled_at = NULL,
+           step = 'awaiting_pickup', data = '{}'::jsonb, booking_id = NULL, updated_at = NOW()
+       WHERE phone = $1
+       RETURNING *`,
+      [phone]
+    );
+    return result.rows[0] || null;
+  }
 }
 
 module.exports = WhatsappConversationModel;

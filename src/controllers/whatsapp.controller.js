@@ -3,6 +3,9 @@ const logger = require('../utils/logger');
 const { handleIncomingMessage, readIncoming } = require('../services/whatsappBookingBot');
 const { getWhatsappProvider } = require('../providers/whatsapp');
 const WhatsappMessageModel = require('../models/whatsappMessage.model');
+const WhatsappConversationModel = require('../models/whatsappConversation.model');
+const UserModel = require('../models/user.model');
+const { getIO } = require('../realtime/socket');
 const { successResponse, errorResponse } = require('../utils/response');
 
 // A readable one-line body for the inbound log — mirrors readIncoming's own shape (text/reply/
@@ -76,6 +79,7 @@ const receiveWhatsappWebhook = (req, res) => {
         logger.info(`WhatsApp message received from ${m.from} (type=${m.type}, id=${m.id})`);
         const { messageType, body } = summarizeInbound(m);
         WhatsappMessageModel.logInbound({ phone: m.from, messageType, body, meta: m })
+          .then((row) => getIO()?.to('admins').emit('whatsapp-message', { phone: m.from, message: row }))
           .catch((err) => logger.warn(`whatsapp_messages: failed to log inbound from ${m.from}: ${err.message}`));
         handleIncomingMessage(m).catch((err) => logger.error(`whatsappBookingBot threw for ${m.from}: ${err.message}`));
       });
@@ -99,12 +103,62 @@ const listWhatsappConversations = async (req, res, next) => {
 };
 
 // ─── GET /api/admin/whatsapp/conversations/:phone ─────────────────────────────
-// Full message-by-message transcript for one phone, oldest first.
+// Full message-by-message transcript for one phone, oldest first, plus the current takeover
+// state so the detail page can show the right banner/buttons without a second request.
 const getWhatsappConversation = async (req, res, next) => {
   try {
-    const messages = await WhatsappMessageModel.findByPhone(req.params.phone);
+    const { phone } = req.params;
+    const [messages, conversation] = await Promise.all([
+      WhatsappMessageModel.findByPhone(phone),
+      WhatsappConversationModel.findByPhone(phone),
+    ]);
     if (!messages.length) return errorResponse(res, 404, 'No messages found for this number');
-    return successResponse(res, 200, 'Conversation fetched', { phone: req.params.phone, messages });
+    const handledByUser = conversation?.handled_by_user_id ? await UserModel.findById(conversation.handled_by_user_id) : null;
+    return successResponse(res, 200, 'Conversation fetched', {
+      phone,
+      messages,
+      handledByAdmin: !!conversation?.handled_by_admin,
+      handledByUserId: conversation?.handled_by_user_id || null,
+      handledByName: handledByUser?.name || null,
+      handledAt: conversation?.handled_at || null,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// Shared by takeover/release — same socket event both ways, so the detail page's banner (and
+// any other admin viewing the same conversation) updates live regardless of who/what changed it.
+const emitTakeoverChanged = (phone, conversation) => {
+  getIO()?.to('admins').emit('whatsapp-takeover-changed', {
+    phone,
+    handledByAdmin: !!conversation?.handled_by_admin,
+    handledByUserId: conversation?.handled_by_user_id || null,
+  });
+};
+
+// ─── POST /api/admin/whatsapp/conversations/:phone/takeover ───────────────────
+// Pauses the bot for this phone — see whatsappBookingBot.js's handleIncomingMessage, which
+// checks this before anything else. Existing step/data is left untouched.
+const takeOverWhatsappConversation = async (req, res, next) => {
+  try {
+    const conversation = await WhatsappConversationModel.takeOver(req.params.phone, req.user.id);
+    emitTakeoverChanged(req.params.phone, conversation);
+    return successResponse(res, 200, 'Conversation taken over');
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── POST /api/admin/whatsapp/conversations/:phone/release ────────────────────
+// Hands control back to the bot and resets the conversation to a clean slate (see
+// WhatsappConversationModel.release) — a human conversation and the bot's scripted flow
+// shouldn't be stitched together.
+const releaseWhatsappConversation = async (req, res, next) => {
+  try {
+    const conversation = await WhatsappConversationModel.release(req.params.phone);
+    emitTakeoverChanged(req.params.phone, conversation);
+    return successResponse(res, 200, 'Conversation released back to the bot');
   } catch (err) {
     next(err);
   }
@@ -112,17 +166,21 @@ const getWhatsappConversation = async (req, res, next) => {
 
 // ─── POST /api/admin/whatsapp/conversations/:phone/messages ───────────────────
 // Lets admin/support staff reply to the customer directly from this page, same as a human
-// support agent texting them — independent of the bot's own state machine (never touches
-// whatsapp_conversations). Plain sendText, so it only reliably delivers within WhatsApp's 24h
-// customer-service window since the customer's last message — fine for an active conversation
-// like the one this page is always opened from, but not a general-purpose outbound channel.
-// Already auto-logged to whatsapp_messages by the provider's own logging wrapper, same as every
-// other outbound send — nothing extra to do here for that.
+// support agent texting them. Auto-takes-over the conversation as a side effect (even if the
+// admin never clicked "Take Over" explicitly) — the whole point is that the bot must never also
+// react to this same customer's next reply once a human is actively chatting with them. Plain
+// sendText, so it only reliably delivers within WhatsApp's 24h customer-service window since the
+// customer's last message — fine for an active conversation like the one this page is always
+// opened from, but not a general-purpose outbound channel. Already auto-logged to
+// whatsapp_messages by the provider's own logging wrapper, same as every other outbound send.
 const sendWhatsappMessage = async (req, res, next) => {
   try {
     const { phone } = req.params;
     const { body } = req.body;
     if (!body || !String(body).trim()) return errorResponse(res, 422, 'body is required');
+
+    const conversation = await WhatsappConversationModel.takeOver(phone, req.user.id);
+    emitTakeoverChanged(phone, conversation);
 
     const result = await getWhatsappProvider().sendText({
       to: phone, body: String(body).trim(),
@@ -137,4 +195,7 @@ const sendWhatsappMessage = async (req, res, next) => {
   }
 };
 
-module.exports = { verifyWhatsappWebhook, receiveWhatsappWebhook, listWhatsappConversations, getWhatsappConversation, sendWhatsappMessage };
+module.exports = {
+  verifyWhatsappWebhook, receiveWhatsappWebhook, listWhatsappConversations, getWhatsappConversation,
+  takeOverWhatsappConversation, releaseWhatsappConversation, sendWhatsappMessage,
+};

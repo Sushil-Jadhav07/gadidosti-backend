@@ -1,6 +1,7 @@
 const FakeWhatsappProvider = require('./FakeWhatsappProvider');
 const MetaWhatsappProvider = require('./MetaWhatsappProvider');
 const WhatsappMessageModel = require('../../models/whatsappMessage.model');
+const { getIO } = require('../../realtime/socket');
 const logger = require('../../utils/logger');
 
 // Reduces each send call's args down to a human-readable body + the type-specific extras worth
@@ -32,7 +33,9 @@ const withMessageLogging = (provider) => {
       // read here to distinguish a human admin's reply from the bot's own sends in the log.
       WhatsappMessageModel.logOutbound({
         phone: args.to, messageType, body, meta: { ...extra, ...args.adminMeta, success: result?.success ?? null },
-      }).catch((err) => logger.warn(`whatsapp_messages: failed to log outbound ${method} to ${args.to}: ${err.message}`));
+      })
+        .then((row) => getIO()?.to('admins').emit('whatsapp-message', { phone: args.to, message: row }))
+        .catch((err) => logger.warn(`whatsapp_messages: failed to log outbound ${method} to ${args.to}: ${err.message}`));
       return result;
     };
   }

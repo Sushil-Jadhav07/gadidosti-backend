@@ -1996,6 +1996,20 @@ const runMigrations = async (client) => {
       CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_phone_time ON whatsapp_messages(phone, created_at);
     `);
 
+    // ── WHATSAPP ADMIN TAKEOVER ──
+    // Without this, the bot processed every inbound message unconditionally, even while an
+    // admin was actively replying to the same customer by hand — a customer's free-text reply
+    // to the admin's own question could accidentally match a bot keyword (e.g. "booking id"
+    // contains "book") and hijack the conversation into a fresh auto-flow mid-human-conversation.
+    // handled_by_admin gates whatsappBookingBot.js's handleIncomingMessage entirely (checked
+    // before anything else) until an admin explicitly releases it (or it's auto-set the moment
+    // an admin sends a manual reply from the WhatsApp admin page, so this can't be forgotten).
+    await client.query(`
+      ALTER TABLE whatsapp_conversations ADD COLUMN IF NOT EXISTS handled_by_admin BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE whatsapp_conversations ADD COLUMN IF NOT EXISTS handled_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+      ALTER TABLE whatsapp_conversations ADD COLUMN IF NOT EXISTS handled_at TIMESTAMPTZ;
+    `);
+
     console.log('✅ Migrations complete!');
   } catch (err) {
     console.error('❌ Migration failed:', err.message);

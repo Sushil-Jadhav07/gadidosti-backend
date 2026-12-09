@@ -48,9 +48,12 @@ class WhatsappMessageModel {
            wm.phone, wm.body AS last_message, wm.direction AS last_direction,
            wm.message_type AS last_message_type, wm.created_at AS last_message_at,
            u.name AS client_name,
+           wc.handled_by_admin, admin_u.name AS handled_by_name,
            (SELECT COUNT(*) FROM whatsapp_messages w2 WHERE w2.phone = wm.phone) AS message_count
          FROM whatsapp_messages wm
          LEFT JOIN users u ON u.phone = wm.phone
+         LEFT JOIN whatsapp_conversations wc ON wc.phone = wm.phone
+         LEFT JOIN users admin_u ON admin_u.id = wc.handled_by_user_id
          ORDER BY wm.phone, wm.created_at DESC
        ) sub
        ${searchClause}

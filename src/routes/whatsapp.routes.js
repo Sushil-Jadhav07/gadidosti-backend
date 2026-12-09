@@ -1,7 +1,10 @@
 const express = require('express');
 const router = express.Router();
 
-const { verifyWhatsappWebhook, receiveWhatsappWebhook, listWhatsappConversations, getWhatsappConversation, sendWhatsappMessage } = require('../controllers/whatsapp.controller');
+const {
+  verifyWhatsappWebhook, receiveWhatsappWebhook, listWhatsappConversations, getWhatsappConversation,
+  takeOverWhatsappConversation, releaseWhatsappConversation, sendWhatsappMessage,
+} = require('../controllers/whatsapp.controller');
 const { authenticate, authorize, requireAdminPage } = require('../middleware/auth.middleware');
 
 /**
@@ -126,5 +129,49 @@ router.get('/admin/whatsapp/conversations/:phone', authenticate, authorize('admi
  *             schema: { $ref: '#/components/schemas/ErrorResponse' }
  */
 router.post('/admin/whatsapp/conversations/:phone/messages', authenticate, authorize('admin', 'staff'), requireAdminPage('support'), sendWhatsappMessage);
+
+/**
+ * @swagger
+ * /api/admin/whatsapp/conversations/{phone}/takeover:
+ *   post:
+ *     tags: [WhatsApp]
+ *     summary: Pause the bot for this phone — admin is handling it by hand (admin/staff with 'support')
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: phone
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Conversation taken over
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/SuccessResponse' }
+ */
+router.post('/admin/whatsapp/conversations/:phone/takeover', authenticate, authorize('admin', 'staff'), requireAdminPage('support'), takeOverWhatsappConversation);
+
+/**
+ * @swagger
+ * /api/admin/whatsapp/conversations/{phone}/release:
+ *   post:
+ *     tags: [WhatsApp]
+ *     summary: Hand the conversation back to the bot and reset it to a clean slate (admin/staff with 'support')
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: phone
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Conversation released back to the bot
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/SuccessResponse' }
+ */
+router.post('/admin/whatsapp/conversations/:phone/release', authenticate, authorize('admin', 'staff'), requireAdminPage('support'), releaseWhatsappConversation);
 
 module.exports = router;
