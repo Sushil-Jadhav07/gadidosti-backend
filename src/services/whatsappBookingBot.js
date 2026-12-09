@@ -261,19 +261,38 @@ const handleTrackShipment = async (phone) => {
   });
 };
 
-// "Talk to support" — acknowledges the customer and fans out an admin notification, same pattern
-// as a new booking lead. No live-agent handoff exists (no human-takeover UI in this app) — this
-// is deliberately just "flag it for a manual callback", consistent with every other WhatsApp lead.
-const handleTalkToSupport = async (phone) => {
+const ASK_SUPPORT_ISSUE = '🙋 Sure — what can we help you with? Please describe your issue in a few words.';
+
+// "Talk to support", step 1 — ask what the issue actually is, rather than notifying admin with
+// nothing but a phone number. No live-agent handoff exists (no human-takeover UI in this app),
+// so this is still just "flag it for a manual callback", but now with real context for that call.
+const startSupportFlow = async (phone) => {
+  await WhatsappConversationModel.save(phone, { step: 'awaiting_support_issue', data: {} });
+  await provider().sendText({ to: phone, body: ASK_SUPPORT_ISSUE });
+};
+
+// "Talk to support", step 2 — the customer described their issue. Acknowledges them, then
+// notifies admin with that issue text plus whatever else we already know about this customer
+// (name, latest booking if any) so the callback isn't starting from zero context.
+const finalizeSupportRequest = async (phone, issueText) => {
   await provider().sendText({
     to: phone,
     body: '🙋 Got it — our support team will call you back on this number shortly.',
   });
+
+  const client = await UserModel.findByPhone(phone);
+  let context = '';
+  if (client?.name) context += ` Name: ${client.name}.`;
+  if (client?.id) {
+    const { bookings } = await BookingModel.findAll({ role: 'client', userId: client.id, sort: 'desc', page: 1, limit: 1 });
+    if (bookings?.[0]) context += ` Latest booking: #${bookings[0].booking_number} (${STATUS_LABELS[bookings[0].status] || bookings[0].status}).`;
+  }
+
   const { users: admins } = await UserModel.findAll({ role: 'admin', limit: 100 });
   await Promise.all((admins || []).map((admin) => NotificationModel.create({
     userId: admin.id,
     title: 'WhatsApp support request',
-    message: `${phone} asked to talk to support via WhatsApp. Please call them back.`,
+    message: `${phone} needs help via WhatsApp: "${issueText}".${context} Please call them back.`,
     type: 'support',
   })));
 };
@@ -414,8 +433,7 @@ const handleIncomingMessage = async (message) => {
         return;
       }
       if (intent === 'support') {
-        await handleTalkToSupport(phone);
-        await WhatsappConversationModel.save(phone, { step: 'completed', data: {} });
+        await startSupportFlow(phone);
         return;
       }
       if (intent === 'quote') {
@@ -445,10 +463,17 @@ const handleIncomingMessage = async (message) => {
           return;
         }
         if (incoming.id === 'menu_track') { await handleTrackShipment(phone); await WhatsappConversationModel.save(phone, { step: 'completed', data: {} }); return; }
-        if (incoming.id === 'menu_support') { await handleTalkToSupport(phone); await WhatsappConversationModel.save(phone, { step: 'completed', data: {} }); return; }
+        if (incoming.id === 'menu_support') { await startSupportFlow(phone); return; }
         if (incoming.id === 'menu_quote') { await startQuoteIntent(phone); return; }
         if (incoming.id === 'menu_book') { await startBookingIntent(phone); return; }
         await provider().sendList({ to: phone, body: `Please pick one from the list.\n\n${MENU_BODY}`, buttonText: MENU_BUTTON, rows: MENU_ROWS });
+        return;
+      }
+
+      case 'awaiting_support_issue': {
+        if (incoming.kind !== 'text') { await provider().sendText({ to: phone, body: UNRECOGNIZED_REPLY }); return; }
+        await finalizeSupportRequest(phone, incoming.value.trim());
+        await WhatsappConversationModel.save(phone, { step: 'completed', data: {} });
         return;
       }
 
