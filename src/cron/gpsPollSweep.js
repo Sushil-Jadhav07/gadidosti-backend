@@ -38,6 +38,15 @@ const toNumber = (v) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
+// external_power is NOT a plain boolean despite the name — confirmed via a live check against
+// the real account: values seen were '0' (no power), 0 (no power), and 12.8 (a real voltage
+// reading, present when external power IS connected). toBool() alone always evaluated a real
+// voltage reading as false, so power_cut was effectively undetectable before this fix. "Powered"
+// now means any positive numeric reading, falling back to toBool for the rare literal true/'1'.
+const externalPowerIsOn = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n > 0 : toBool(v);
+};
 const parseFixTime = (raw) => {
   const d = raw ? new Date(raw) : null;
   return d && !Number.isNaN(d.getTime()) ? d : new Date();
@@ -78,7 +87,7 @@ const pollOnce = async () => {
     const speed = toNumber(device.speed) || 0;
     const course = toNumber(device.course);
     const ignition = toBool(device.ignition);
-    const externalPower = toBool(device.external_power);
+    const externalPower = externalPowerIsOn(device.external_power);
     const batteryLevel = toNumber(device.batteryLevel);
     // totalDistance is in meters, not km — confirmed against Roadcast's own Dec 2026 pull-API
     // guide, whose worked example for this same vendor account/IMEI gives odometer (km) and

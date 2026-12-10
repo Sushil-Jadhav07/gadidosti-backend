@@ -5,6 +5,7 @@ const GpsOwnerDeviceModel = require('../models/gpsOwnerDevice.model');
 const GpsPositionHistoryModel = require('../models/gpsPositionHistory.model');
 const GpsAlertModel = require('../models/gpsAlert.model');
 const GpsImmobilizeCommandModel = require('../models/gpsImmobilizeCommand.model');
+const GpsOdometerOverrideModel = require('../models/gpsOdometerOverride.model');
 const AuditLogModel = require('../models/auditLog.model');
 const { getCachedAddress } = require('../services/addressCache');
 const { deriveTripsAndStops, aggregatePositions, derivePortEvents } = require('../services/gpsTripDerivation');
@@ -56,10 +57,11 @@ const withLinkedTruck = async (device) => {
   if (!device?.deviceImei) return device;
   try {
     const truck = await TruckModel.findByGpsImei(device.deviceImei);
-    const [address, odometerRange, immobilized] = await Promise.all([
+    const [address, odometerRange, immobilized, odometerOverride] = await Promise.all([
       getCachedAddress(device.latitude, device.longitude),
       GpsPositionHistoryModel.findFirstAndLastOdometerSince(device.deviceImei, istDayStart()),
       GpsImmobilizeCommandModel.isImmobilized(device.deviceImei),
+      GpsOdometerOverrideModel.findByImei(device.deviceImei),
     ]);
     const todayKm = (odometerRange?.first_odometer != null && odometerRange?.last_odometer != null)
       ? Math.max(0, Math.round((Number(odometerRange.last_odometer) - Number(odometerRange.first_odometer)) * 10) / 10)
@@ -69,15 +71,30 @@ const withLinkedTruck = async (device) => {
     const fuelRaw = device.fuel !== '' && device.fuel != null ? device.fuel : device.soc;
     const fuelPct = fuelRaw !== '' && fuelRaw != null && Number.isFinite(Number(fuelRaw)) ? Math.round(Number(fuelRaw)) : null;
     // totalDistance is in meters, not km — see gpsPollSweep.js for how this was confirmed.
-    const odometer = Number.isFinite(Number(device.totalDistance)) ? Math.round(Number(device.totalDistance) / 1000) : null;
+    // Admin-set offset (gps_odometer_overrides) is added on top when present — a correction for
+    // when the vendor's own reading is wrong (e.g. after a device swap), not a replacement value,
+    // so it keeps being right as the vendor's raw reading keeps climbing day to day. today_km is
+    // a same-day delta (see odometerRange above) and is deliberately NOT offset — a constant
+    // addition to both ends of a delta cancels out on its own.
+    const rawOdometer = Number.isFinite(Number(device.totalDistance)) ? Number(device.totalDistance) / 1000 : null;
+    const odometer = rawOdometer != null
+      ? Math.round((rawOdometer + Number(odometerOverride?.offset_km || 0)) * 10) / 10
+      : null;
+    // external_power is not a plain boolean despite the name — a real numeric reading (e.g.
+    // 12.8) is the vehicle's actual voltage when external power is connected; see
+    // gpsPollSweep.js's externalPowerIsOn for how this was confirmed against the live account.
+    const voltageRaw = Number(device.external_power);
+    const voltage = Number.isFinite(voltageRaw) && voltageRaw > 0 ? voltageRaw : null;
 
     return {
       ...device,
       truckId: truck?.id || null,
       truckRegistration: truck?.registration || null,
       odometer,
+      odometerOverridden: !!odometerOverride,
       todayKm,
       fuelPct,
+      voltage,
       address,
       immobilized,
       driver: truck?.driver_id ? { name: truck.driver_name || null, phone: truck.driver_phone || null } : null,
@@ -714,6 +731,44 @@ const setDeviceExpiry = async (req, res, next) => {
   }
 };
 
+// ─── PATCH /api/tracking/devices/:imei/odometer ───────────────────────────────
+// Admin/staff only — a correction for when the vendor's own odometer reading is wrong (e.g.
+// after a device swap/reset), stored as an offset (not an absolute value) so it keeps being
+// correct as the vendor's raw reading keeps climbing — see GpsOdometerOverrideModel and
+// withLinkedTruck's own comment for how the offset gets applied on every read.
+const setDeviceOdometer = async (req, res, next) => {
+  try {
+    const { imei } = req.params;
+    const { odometer_km: odometerKm } = req.body;
+    if (odometerKm == null || !Number.isFinite(Number(odometerKm)) || Number(odometerKm) < 0) {
+      return errorResponse(res, 422, 'odometer_km must be a non-negative number');
+    }
+
+    let rawTotalDistanceM = (await provider.getDeviceByImei(imei))?.totalDistance;
+    if (!Number.isFinite(Number(rawTotalDistanceM))) {
+      const cached = await TrackingLastKnownModel.findByImei(imei);
+      rawTotalDistanceM = cached?.raw?.totalDistance;
+    }
+    if (!Number.isFinite(Number(rawTotalDistanceM))) {
+      return errorResponse(res, 502, "Could not read this device's current odometer from the GPS vendor — try again shortly.");
+    }
+
+    const rawOdometerKm = Number(rawTotalDistanceM) / 1000;
+    const offsetKm = Math.round((Number(odometerKm) - rawOdometerKm) * 100) / 100;
+    await GpsOdometerOverrideModel.upsert(imei, offsetKm, req.user.id);
+
+    await AuditLogModel.log({
+      userId: req.user.id, action: 'GPS_ODOMETER_OVERRIDDEN', entity: 'gps_odometer_overrides', entityId: null,
+      meta: { imei, odometer_km: Number(odometerKm), raw_odometer_km: Math.round(rawOdometerKm * 10) / 10, offset_km: offsetKm },
+      ipAddress: req.ip,
+    });
+
+    return successResponse(res, 200, 'Odometer updated', { imei, odometer_km: Math.round(Number(odometerKm) * 10) / 10 });
+  } catch (err) {
+    next(err);
+  }
+};
+
 // ─── POST /api/tracking/devices/:imei/immobilize ──────────────────────────────
 // Admin/staff only (safety-critical, and the only roles with the full fleet in view).
 // Deliberately gated separately from ROADCAST_V2_BASE_URL/v2Configured() (which Alerts alone
@@ -798,5 +853,5 @@ module.exports = {
   getTripReportSummary, getTripReportForDevice, getAlerts, getDeviceHistory,
   getTravelSummary, getTravelSummaryDays, getStoppageSummary, getStoppageForDevice, getDistanceReport,
   getPortReport, getPortEventsForDevice, getExpiry, setDeviceExpiry,
-  requestImmobilize, getImmobilizeHistory,
+  requestImmobilize, getImmobilizeHistory, setDeviceOdometer,
 };

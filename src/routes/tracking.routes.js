@@ -6,7 +6,7 @@ const {
   getTripReportSummary, getTripReportForDevice, getAlerts, getDeviceHistory,
   getTravelSummary, getTravelSummaryDays, getStoppageSummary, getStoppageForDevice, getDistanceReport,
   getPortReport, getPortEventsForDevice, getExpiry, setDeviceExpiry,
-  requestImmobilize, getImmobilizeHistory,
+  requestImmobilize, getImmobilizeHistory, setDeviceOdometer,
 } = require('../controllers/tracking.controller');
 const { authenticate, authorize, requireAdminPage } = require('../middleware/auth.middleware');
 const { linkDeviceToTruckValidation } = require('../validations/tracking.validation');
@@ -270,6 +270,10 @@ router.get('/tracking/reports/ports/:imei', authenticate, authorize('admin', 'st
 // ─── Expiry (P3) ────────────────────────────────────────────────────────────────────────────────
 router.get('/tracking/expiry', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getExpiry);
 router.patch('/admin/tracking/devices/:imei/expiry', authenticate, authorize('admin', 'staff'), requireAdminPage('tracking'), setDeviceExpiry);
+
+// ─── Odometer correction — admin/staff only, an offset applied on top of the vendor's own
+// reading (see setDeviceOdometer's own comment), for when that reading is wrong ────────────────
+router.patch('/tracking/devices/:imei/odometer', authenticate, authorize('admin', 'staff'), requireAdminPage('tracking'), setDeviceOdometer);
 
 // ─── Immobilize (P3) — admin/staff only; NOT yet connected to a real vendor command API, see
 // requestImmobilize's own comment — every call returns 501, never a false success ──────────────

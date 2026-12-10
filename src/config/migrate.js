@@ -1980,6 +1980,16 @@ const runMigrations = async (client) => {
       -- their /immobilize/history response for reconciliation — our own id (a UUID) is never
       -- known to the vendor, so without this the two can never be correlated.
       ALTER TABLE gps_immobilize_commands ADD COLUMN IF NOT EXISTS vendor_command_id TEXT;
+
+      -- Admin-set odometer correction — an offset added to whatever the vendor currently
+      -- reports (not an absolute value), so it keeps being correct as the vendor's own raw
+      -- odometer keeps climbing. See src/models/gpsOdometerOverride.model.js.
+      CREATE TABLE IF NOT EXISTS gps_odometer_overrides (
+        device_imei   TEXT PRIMARY KEY,
+        offset_km     NUMERIC(10,2) NOT NULL,
+        set_by        UUID REFERENCES users(id) ON DELETE SET NULL,
+        set_at        TIMESTAMPTZ DEFAULT NOW()
+      );
     `);
 
     // ── WHATSAPP MESSAGE LOG ──
