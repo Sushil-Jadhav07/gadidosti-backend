@@ -6,7 +6,7 @@ const {
   getTripReportSummary, getTripReportForDevice, getAlerts, getDeviceHistory,
   getTravelSummary, getTravelSummaryDays, getStoppageSummary, getStoppageForDevice, getDistanceReport,
   getPortReport, getPortEventsForDevice, getExpiry, setDeviceExpiry,
-  requestImmobilize, getImmobilizeHistory, setDeviceOdometer,
+  requestImmobilize, getImmobilizeHistory, setDeviceOdometer, setDeviceOverride,
 } = require('../controllers/tracking.controller');
 const { authenticate, authorize, requireAdminPage } = require('../middleware/auth.middleware');
 const { linkDeviceToTruckValidation } = require('../validations/tracking.validation');
@@ -274,6 +274,13 @@ router.patch('/admin/tracking/devices/:imei/expiry', authenticate, authorize('ad
 // ─── Odometer correction — admin/staff only, an offset applied on top of the vendor's own
 // reading (see setDeviceOdometer's own comment), for when that reading is wrong ────────────────
 router.patch('/tracking/devices/:imei/odometer', authenticate, authorize('admin', 'staff'), requireAdminPage('tracking'), setDeviceOdometer);
+
+// ─── Device name/phone correction — admin/staff only, a plain text replacement for the
+// vendor's own name/phone (see setDeviceOverride's own comment). Callable from either the
+// Live Tracking page OR the Trucks page's Edit Truck modal (for a truck with a linked GPS
+// device) — gated on either page permission, not just 'tracking', so a staff member who only
+// has Trucks access isn't blocked from using it there. ──────────────────────────────────────
+router.patch('/tracking/devices/:imei/override', authenticate, authorize('admin', 'staff'), requireAdminPage('tracking', 'trucks'), setDeviceOverride);
 
 // ─── Immobilize (P3) — admin/staff only; NOT yet connected to a real vendor command API, see
 // requestImmobilize's own comment — every call returns 501, never a false success ──────────────

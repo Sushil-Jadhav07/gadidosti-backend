@@ -1990,6 +1990,18 @@ const runMigrations = async (client) => {
         set_by        UUID REFERENCES users(id) ON DELETE SET NULL,
         set_at        TIMESTAMPTZ DEFAULT NOW()
       );
+
+      -- Admin-set display name/phone for a tracker device — replaces whatever the vendor sends
+      -- for name/phone on every read (not merged/offset, unlike odometer — these are plain
+      -- text labels, there's nothing to add an offset to). Either column can be null (admin may
+      -- only want to correct one of the two). See src/models/gpsDeviceOverride.model.js.
+      CREATE TABLE IF NOT EXISTS gps_device_overrides (
+        device_imei   TEXT PRIMARY KEY,
+        display_name  TEXT,
+        display_phone TEXT,
+        set_by        UUID REFERENCES users(id) ON DELETE SET NULL,
+        set_at        TIMESTAMPTZ DEFAULT NOW()
+      );
     `);
 
     // ── WHATSAPP MESSAGE LOG ──

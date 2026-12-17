@@ -6,9 +6,10 @@ const GpsPositionHistoryModel = require('../models/gpsPositionHistory.model');
 const GpsAlertModel = require('../models/gpsAlert.model');
 const GpsImmobilizeCommandModel = require('../models/gpsImmobilizeCommand.model');
 const GpsOdometerOverrideModel = require('../models/gpsOdometerOverride.model');
+const GpsDeviceOverrideModel = require('../models/gpsDeviceOverride.model');
 const AuditLogModel = require('../models/auditLog.model');
 const { getCachedAddress } = require('../services/addressCache');
-const { deriveTripsAndStops, aggregatePositions, derivePortEvents } = require('../services/gpsTripDerivation');
+const { deriveTripsAndStops, aggregatePositions, derivePortEvents, findStops } = require('../services/gpsTripDerivation');
 const { successResponse, errorResponse } = require('../utils/response');
 const logger = require('../utils/logger');
 
@@ -47,21 +48,56 @@ const getAllowedImeis = async (req) => {
   return new Set(imeis);
 };
 
+const IDLE_SPEED_KMPH_FOR_CURRENT_STOP = 5; // matches gpsTripDerivation's own IDLE_SPEED_KMPH
+
+// Where/since-when a device has been sitting still, for the single-device detail view only —
+// deliberately NOT computed for the fleet list (see withLinkedTruck's includeCurrentStop param),
+// since it means an extra position-history query + derivation pass per device, too expensive to
+// do for all ~25+ devices on every 15s list poll. Reuses findStops (already powers Playback/Trip
+// Report) rather than a separate ad-hoc "is it stopped" check, so this can never disagree with
+// what the Stoppage Report would say about the same moment. Only returns something when the
+// vehicle's current speed is already idle AND the derived stop run extends to the very last
+// position we have — otherwise this would be reporting a *past* stop that's since ended.
+const getCurrentStopInfo = async (device) => {
+  const speed = Number(device.speed) || 0;
+  if (speed > IDLE_SPEED_KMPH_FOR_CURRENT_STOP) return null;
+  try {
+    const positions = await GpsPositionHistoryModel.findByImeiInRange(
+      device.deviceImei, new Date(Date.now() - 24 * 3600 * 1000), new Date()
+    );
+    if (!positions.length) return null;
+    const stops = findStops(positions);
+    const last = stops[stops.length - 1];
+    if (!last || last.endIdx !== positions.length - 1) return null; // not the ongoing stop
+    const address = await getCachedAddress(last.latitude, last.longitude);
+    return {
+      address, lat: last.latitude, lng: last.longitude,
+      since: last.arrival, durationSec: last.durationSec,
+    };
+  } catch (err) {
+    logger.warn(`getCurrentStopInfo: failed for ${device.deviceImei}: ${err.message}`);
+    return null;
+  }
+};
+
 // Merges "which of our trucks (if any) this device is linked to" onto a raw device reading —
 // the Bolt vendor has no concept of our trucks at all, so this is the only place that join ever
 // happens. Also where the 6 extra GPS-app device fields (odometer, today_km, fuel_pct, address,
 // driver) get added — all additive, the original raw Bolt fields are kept as-is. Best-effort: a
 // lookup failure just leaves the device without this extra info rather than failing the whole
-// request over it.
-const withLinkedTruck = async (device) => {
+// request over it. `includeCurrentStop` is opt-in (see getCurrentStopInfo's own comment) — only
+// the single-device detail endpoints pass it.
+const withLinkedTruck = async (device, { includeCurrentStop = false } = {}) => {
   if (!device?.deviceImei) return device;
   try {
     const truck = await TruckModel.findByGpsImei(device.deviceImei);
-    const [address, odometerRange, immobilized, odometerOverride] = await Promise.all([
+    const [address, odometerRange, immobilized, odometerOverride, deviceOverride, currentStop] = await Promise.all([
       getCachedAddress(device.latitude, device.longitude),
       GpsPositionHistoryModel.findFirstAndLastOdometerSince(device.deviceImei, istDayStart()),
       GpsImmobilizeCommandModel.isImmobilized(device.deviceImei),
       GpsOdometerOverrideModel.findByImei(device.deviceImei),
+      GpsDeviceOverrideModel.findByImei(device.deviceImei),
+      includeCurrentStop ? getCurrentStopInfo(device) : Promise.resolve(null),
     ]);
     const todayKm = (odometerRange?.first_odometer != null && odometerRange?.last_odometer != null)
       ? Math.max(0, Math.round((Number(odometerRange.last_odometer) - Number(odometerRange.first_odometer)) * 10) / 10)
@@ -88,6 +124,13 @@ const withLinkedTruck = async (device) => {
 
     return {
       ...device,
+      // Admin-set display name/phone (gps_device_overrides) replace the vendor's own raw
+      // name/phone outright — unlike odometer, these are plain text corrections, not an offset
+      // on top of a number, so there's nothing to add; the override value just wins.
+      name: deviceOverride?.display_name || device.name,
+      phone: deviceOverride?.display_phone || device.phone,
+      nameOverridden: !!deviceOverride?.display_name,
+      phoneOverridden: !!deviceOverride?.display_phone,
       truckId: truck?.id || null,
       truckRegistration: truck?.registration || null,
       odometer,
@@ -97,6 +140,7 @@ const withLinkedTruck = async (device) => {
       voltage,
       address,
       immobilized,
+      currentStop,
       driver: truck?.driver_id ? { name: truck.driver_name || null, phone: truck.driver_phone || null } : null,
     };
   } catch (err) {
@@ -182,12 +226,12 @@ const getDeviceByName = async (req, res, next) => {
     if (!device) {
       const cached = await TrackingLastKnownModel.findByName(req.params.name);
       if (!cached) return errorResponse(res, 404, 'Device not found');
-      const withTruck = await assertAllowed(req, await withLinkedTruck(projectCached(cached)));
+      const withTruck = await assertAllowed(req, await withLinkedTruck(projectCached(cached), { includeCurrentStop: true }));
       if (!withTruck) return errorResponse(res, 404, 'Device not found');
       return successResponse(res, 200, 'Device fetched (cached — live tracking unavailable)', { device: withTruck });
     }
     cacheDevice(device);
-    const withTruck = await assertAllowed(req, await withLinkedTruck(device));
+    const withTruck = await assertAllowed(req, await withLinkedTruck(device, { includeCurrentStop: true }));
     if (!withTruck) return errorResponse(res, 404, 'Device not found');
     return successResponse(res, 200, 'Device fetched', { device: withTruck });
   } catch (err) {
@@ -202,12 +246,12 @@ const getDeviceByImei = async (req, res, next) => {
     if (!device) {
       const cached = await TrackingLastKnownModel.findByImei(req.params.imei);
       if (!cached) return errorResponse(res, 404, 'Device not found');
-      const withTruck = await assertAllowed(req, await withLinkedTruck(projectCached(cached)));
+      const withTruck = await assertAllowed(req, await withLinkedTruck(projectCached(cached), { includeCurrentStop: true }));
       if (!withTruck) return errorResponse(res, 404, 'Device not found');
       return successResponse(res, 200, 'Device fetched (cached — live tracking unavailable)', { device: withTruck });
     }
     cacheDevice(device);
-    const withTruck = await assertAllowed(req, await withLinkedTruck(device));
+    const withTruck = await assertAllowed(req, await withLinkedTruck(device, { includeCurrentStop: true }));
     if (!withTruck) return errorResponse(res, 404, 'Device not found');
     return successResponse(res, 200, 'Device fetched', { device: withTruck });
   } catch (err) {
@@ -769,6 +813,37 @@ const setDeviceOdometer = async (req, res, next) => {
   }
 };
 
+// ─── PATCH /api/tracking/devices/:imei/override ───────────────────────────────
+// Admin/staff only — corrects the tracker's display name/phone when the vendor's own value is
+// wrong or unhelpful (e.g. inconsistent formatting like "HR 63D 0385" vs "HR63D2758"). Either
+// field can be sent alone — see GpsDeviceOverrideModel.upsert's own COALESCE for why the other
+// one is left untouched rather than cleared.
+const setDeviceOverride = async (req, res, next) => {
+  try {
+    const { imei } = req.params;
+    const { display_name: displayName, display_phone: displayPhone } = req.body;
+    if (!displayName?.trim() && !displayPhone?.trim()) {
+      return errorResponse(res, 422, 'Provide display_name and/or display_phone');
+    }
+
+    const updated = await GpsDeviceOverrideModel.upsert(
+      imei, { displayName: displayName?.trim(), displayPhone: displayPhone?.trim() }, req.user.id
+    );
+
+    await AuditLogModel.log({
+      userId: req.user.id, action: 'GPS_DEVICE_OVERRIDDEN', entity: 'gps_device_overrides', entityId: null,
+      meta: { imei, display_name: updated.display_name, display_phone: updated.display_phone },
+      ipAddress: req.ip,
+    });
+
+    return successResponse(res, 200, 'Device updated', {
+      imei, display_name: updated.display_name, display_phone: updated.display_phone,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 // ─── POST /api/tracking/devices/:imei/immobilize ──────────────────────────────
 // Admin/staff only (safety-critical, and the only roles with the full fleet in view).
 // Deliberately gated separately from ROADCAST_V2_BASE_URL/v2Configured() (which Alerts alone
@@ -853,5 +928,5 @@ module.exports = {
   getTripReportSummary, getTripReportForDevice, getAlerts, getDeviceHistory,
   getTravelSummary, getTravelSummaryDays, getStoppageSummary, getStoppageForDevice, getDistanceReport,
   getPortReport, getPortEventsForDevice, getExpiry, setDeviceExpiry,
-  requestImmobilize, getImmobilizeHistory, setDeviceOdometer,
+  requestImmobilize, getImmobilizeHistory, setDeviceOdometer, setDeviceOverride,
 };
