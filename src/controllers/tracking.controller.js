@@ -9,7 +9,7 @@ const GpsOdometerOverrideModel = require('../models/gpsOdometerOverride.model');
 const GpsDeviceOverrideModel = require('../models/gpsDeviceOverride.model');
 const AuditLogModel = require('../models/auditLog.model');
 const { getCachedAddress } = require('../services/addressCache');
-const { deriveTripsAndStops, aggregatePositions, derivePortEvents, findStops } = require('../services/gpsTripDerivation');
+const { deriveTripsAndStops, aggregatePositions, derivePortEvents } = require('../services/gpsTripDerivation');
 const { successResponse, errorResponse } = require('../utils/response');
 const logger = require('../utils/logger');
 
@@ -52,12 +52,20 @@ const IDLE_SPEED_KMPH_FOR_CURRENT_STOP = 5; // matches gpsTripDerivation's own I
 
 // Where/since-when a device has been sitting still, for the single-device detail view only —
 // deliberately NOT computed for the fleet list (see withLinkedTruck's includeCurrentStop param),
-// since it means an extra position-history query + derivation pass per device, too expensive to
-// do for all ~25+ devices on every 15s list poll. Reuses findStops (already powers Playback/Trip
-// Report) rather than a separate ad-hoc "is it stopped" check, so this can never disagree with
-// what the Stoppage Report would say about the same moment. Only returns something when the
-// vehicle's current speed is already idle AND the derived stop run extends to the very last
-// position we have — otherwise this would be reporting a *past* stop that's since ended.
+// since it means an extra position-history query per device, too expensive to do for all ~25+
+// devices on every 15s list poll.
+//
+// Deliberately NOT built on findStops (the Trip Report/Playback derivation) — confirmed live
+// against a real parked device: once ignition is off, the vendor can keep reporting the exact
+// same deviceFixTime across many consecutive polls (the GPS module sleeps rather than taking a
+// fresh fix), so several of our own gps_position_history rows end up with an IDENTICAL
+// recorded_at. findStops's duration math is a delta between the first and last row of a run —
+// against frozen, non-advancing timestamps that collapses to ~0, which falls under its 2-minute
+// minimum-stop-length cutoff and the whole stop gets silently dropped. This instead just walks
+// backward from the latest reading while speed stays idle and reports the EARLIEST timestamp
+// seen in that run as "since" — no minimum-duration cutoff, so a device that only just stopped
+// still shows something, and frozen vendor timestamps only ever make the reported duration an
+// underestimate, never a dropped result entirely.
 const getCurrentStopInfo = async (device) => {
   const speed = Number(device.speed) || 0;
   if (speed > IDLE_SPEED_KMPH_FOR_CURRENT_STOP) return null;
@@ -66,13 +74,18 @@ const getCurrentStopInfo = async (device) => {
       device.deviceImei, new Date(Date.now() - 24 * 3600 * 1000), new Date()
     );
     if (!positions.length) return null;
-    const stops = findStops(positions);
-    const last = stops[stops.length - 1];
-    if (!last || last.endIdx !== positions.length - 1) return null; // not the ongoing stop
+
+    let i = positions.length - 1;
+    while (i > 0 && (Number(positions[i - 1].speed) || 0) <= IDLE_SPEED_KMPH_FOR_CURRENT_STOP) i--;
+    const since = positions[i].recorded_at;
+    const last = positions[positions.length - 1];
+    const durationSec = Math.max(0, Math.round((new Date(last.recorded_at) - new Date(since)) / 1000));
     const address = await getCachedAddress(last.latitude, last.longitude);
     return {
-      address, lat: last.latitude, lng: last.longitude,
-      since: last.arrival, durationSec: last.durationSec,
+      address,
+      lat: last.latitude != null ? Number(last.latitude) : null,
+      lng: last.longitude != null ? Number(last.longitude) : null,
+      since, durationSec,
     };
   } catch (err) {
     logger.warn(`getCurrentStopInfo: failed for ${device.deviceImei}: ${err.message}`);
