@@ -252,9 +252,16 @@ const updateTruck = async (req, res, next) => {
     if (!truck) return errorResponse(res, 404, 'Truck not found');
     if (req.user.role === 'broker' && truck.broker_id !== req.user.id) return errorResponse(res, 403, 'Not your truck');
 
-    const { driver_id, type, category, capacity, make, year, insurance_expiry, status, body_type, capacity_tons } = req.body;
+    const { driver_id, type, category, capacity, make, year, insurance_expiry, status, body_type, capacity_tons, registration } = req.body;
+
+    if (registration && registration.trim() !== truck.registration) {
+      const existing = await TruckModel.findByRegistration(registration.trim());
+      if (existing && existing.id !== truck.id) return errorResponse(res, 409, 'A truck with this registration already exists');
+    }
+
     const updated = await TruckModel.update(req.params.id, {
       driverId: driver_id, type, category, capacity, make, year, insuranceExpiry: insurance_expiry, status, bodyType: body_type, capacityTons: capacity_tons,
+      registration: registration?.trim(),
     });
 
     await AuditLogModel.log({
@@ -269,6 +276,9 @@ const updateTruck = async (req, res, next) => {
     const full = await TruckModel.findById(updated.id);
     return successResponse(res, 200, 'Truck updated', { truck: projectTruck(full) });
   } catch (err) {
+    // Belt-and-braces alongside the findByRegistration pre-check above — a DB-level UNIQUE
+    // constraint backs this too, in case two edits race each other.
+    if (err.code === '23505') return errorResponse(res, 409, 'A truck with this registration already exists');
     next(err);
   }
 };

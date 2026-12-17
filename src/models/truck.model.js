@@ -150,7 +150,7 @@ class TruckModel {
     };
   }
 
-  static async update(id, { driverId, type, category, capacity, make, year, insuranceExpiry, status, bodyType, capacityTons }) {
+  static async update(id, { driverId, type, category, capacity, make, year, insuranceExpiry, status, bodyType, capacityTons, registration }) {
     const result = await pool.query(
       `UPDATE trucks SET
          driver_id = COALESCE($1, driver_id),
@@ -163,10 +163,11 @@ class TruckModel {
          status = COALESCE($8, status),
          body_type = COALESCE($9, body_type),
          capacity_tons = COALESCE($10, capacity_tons),
+         registration = COALESCE($11, registration),
          updated_at = NOW()
-       WHERE id = $11
+       WHERE id = $12
        RETURNING *`,
-      [driverId, type, category, capacity, make, year, insuranceExpiry, status, bodyType, capacityTons, id]
+      [driverId, type, category, capacity, make, year, insuranceExpiry, status, bodyType, capacityTons, registration, id]
     );
     return result.rows[0] || null;
   }

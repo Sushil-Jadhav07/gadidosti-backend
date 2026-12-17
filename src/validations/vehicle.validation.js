@@ -35,6 +35,8 @@ const createTruckValidation = [
 ];
 
 const updateTruckValidation = [
+  body('registration').optional({ nullable: true, checkFalsy: true }).trim()
+    .matches(REGISTRATION_REGEX).withMessage('Registration number looks invalid, e.g. MH-12-AB-1234'),
   body('category').optional({ nullable: true, checkFalsy: true }).trim()
     .isIn(TRUCK_CATEGORIES).withMessage(`Category must be one of: ${TRUCK_CATEGORIES.join(', ')}`),
   body('capacity').optional({ nullable: true, checkFalsy: true }).trim().notEmpty().withMessage('Capacity cannot be blank'),
