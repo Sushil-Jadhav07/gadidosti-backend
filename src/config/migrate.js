@@ -2002,6 +2002,20 @@ const runMigrations = async (client) => {
         set_by        UUID REFERENCES users(id) ON DELETE SET NULL,
         set_at        TIMESTAMPTZ DEFAULT NOW()
       );
+
+      -- Live-location share links (vehicle Share sheet, "Live location" with a chosen validity)
+      -- — mirrors bookings.tracking_share_token's unguessable-token idea, but as its own table
+      -- (not a column) since one device can have many links outstanding at once, each with its
+      -- own independent expiry, whereas a booking lazily generates and reuses a single token.
+      -- See src/models/gpsShareLink.model.js.
+      CREATE TABLE IF NOT EXISTS gps_share_links (
+        token         TEXT PRIMARY KEY,
+        device_imei   TEXT NOT NULL,
+        created_by    UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at    TIMESTAMPTZ DEFAULT NOW(),
+        expires_at    TIMESTAMPTZ NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_gps_share_links_imei ON gps_share_links(device_imei);
     `);
 
     // ── WHATSAPP MESSAGE LOG ──

@@ -7,6 +7,7 @@ const {
   getTravelSummary, getTravelSummaryDays, getStoppageSummary, getStoppageForDevice, getDistanceReport,
   getPortReport, getPortEventsForDevice, getExpiry, setDeviceExpiry,
   requestImmobilize, getImmobilizeHistory, setDeviceOdometer, setDeviceOverride,
+  createDeviceShareLink, getPublicDeviceTracking,
 } = require('../controllers/tracking.controller');
 const { authenticate, authorize, requireAdminPage } = require('../middleware/auth.middleware');
 const { linkDeviceToTruckValidation } = require('../validations/tracking.validation');
@@ -90,6 +91,12 @@ router.get('/tracking/devices/name/:name', authenticate, authorize('admin', 'sta
  *             schema: { $ref: '#/components/schemas/ErrorResponse' }
  */
 router.get('/tracking/devices/imei/:imei', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), getDeviceByImei);
+
+// ─── Live-location share link — same access as the route above (live+cache fallback, gps_owner
+// scoped to their granted set). GET /track/device/:token below is its public, unauthenticated
+// counterpart — no authenticate/authorize/requireAdminPage at all, by design. ──────────────────
+router.post('/tracking/devices/:imei/share-link', authenticate, authorize('admin', 'staff', 'gps_owner'), requireAdminPage('tracking'), createDeviceShareLink);
+router.get('/track/device/:token', getPublicDeviceTracking);
 
 /**
  * @swagger

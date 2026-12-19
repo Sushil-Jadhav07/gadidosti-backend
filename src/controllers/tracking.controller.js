@@ -7,6 +7,7 @@ const GpsAlertModel = require('../models/gpsAlert.model');
 const GpsImmobilizeCommandModel = require('../models/gpsImmobilizeCommand.model');
 const GpsOdometerOverrideModel = require('../models/gpsOdometerOverride.model');
 const GpsDeviceOverrideModel = require('../models/gpsDeviceOverride.model');
+const GpsShareLinkModel = require('../models/gpsShareLink.model');
 const AuditLogModel = require('../models/auditLog.model');
 const { getCachedAddress } = require('../services/addressCache');
 const { deriveTripsAndStops, aggregatePositions, derivePortEvents } = require('../services/gpsTripDerivation');
@@ -267,6 +268,82 @@ const getDeviceByImei = async (req, res, next) => {
     const withTruck = await assertAllowed(req, await withLinkedTruck(device, { includeCurrentStop: true }));
     if (!withTruck) return errorResponse(res, 404, 'Device not found');
     return successResponse(res, 200, 'Device fetched', { device: withTruck });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const MIN_SHARE_MINUTES = 1;
+const MAX_SHARE_MINUTES = 4320; // 3 days — the longest option the app's Share sheet offers
+
+// ─── POST /api/tracking/devices/:imei/share-link ───────────────────────────────
+// Same access as GET /api/tracking/devices/imei/:imei (live+cache fallback, gps_owner scoped to
+// their granted set) — a share link can only ever be created for a device the caller could
+// already view, so this never leaks the existence of a device outside that. A fresh token is
+// minted every call (see GpsShareLinkModel's own comment for why, unlike the booking tracking
+// link's lazy-reuse) — the caller is expected to send whichever one comes back, not cache it.
+const createDeviceShareLink = async (req, res, next) => {
+  try {
+    const { imei } = req.params;
+    const validMinutes = Number(req.body?.valid_minutes);
+    if (!Number.isFinite(validMinutes) || validMinutes < MIN_SHARE_MINUTES || validMinutes > MAX_SHARE_MINUTES) {
+      return errorResponse(res, 422, `valid_minutes must be between ${MIN_SHARE_MINUTES} and ${MAX_SHARE_MINUTES}`);
+    }
+
+    const device = await provider.getDeviceByImei(imei);
+    if (!device) {
+      const cached = await TrackingLastKnownModel.findByImei(imei);
+      if (!cached || !(await assertAllowed(req, projectCached(cached)))) return errorResponse(res, 404, 'Device not found');
+    } else if (!(await assertAllowed(req, device))) {
+      return errorResponse(res, 404, 'Device not found');
+    }
+
+    const expiresAt = new Date(Date.now() + validMinutes * 60 * 1000);
+    const link = await GpsShareLinkModel.create({ deviceImei: imei, createdBy: req.user.id, expiresAt });
+    const baseUrl = (process.env.CLIENT_WEB_BASE_URL || 'https://gadidostclient.asynk.in').replace(/\/+$/, '');
+
+    return successResponse(res, 200, 'Tracking link created', {
+      token: link.token, shareUrl: `${baseUrl}/v/${link.token}`, expiresAt: link.expires_at,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/track/device/:token ──────────────────────────────────────────────
+// Public, unauthenticated — the landing endpoint the share link above points at (via
+// gadidosti-client's /v/:token page), same "anyone holding the link can see it" reasoning as
+// GET /api/track/:token's booking counterpart. Deliberately narrow: only what the vehicle Share
+// sheet actually needs to show a live map, never the IMEI, SIM/phone, driver, or any history —
+// an expired or unknown token gets exactly the same 404, never confirming which it was.
+const getPublicDeviceTracking = async (req, res, next) => {
+  try {
+    const link = await GpsShareLinkModel.findValidByToken(req.params.token);
+    if (!link) return errorResponse(res, 404, 'Tracking link not found or expired');
+
+    let device = await provider.getDeviceByImei(link.device_imei);
+    if (!device) {
+      const cached = await TrackingLastKnownModel.findByImei(link.device_imei);
+      if (!cached) return errorResponse(res, 404, 'Tracking link not found or expired');
+      device = projectCached(cached);
+    }
+
+    const [truck, address] = await Promise.all([
+      TruckModel.findByGpsImei(link.device_imei),
+      getCachedAddress(device.latitude, device.longitude),
+    ]);
+
+    return successResponse(res, 200, 'Location fetched', {
+      registration: truck?.registration || device.name || null,
+      latitude: device.latitude != null ? Number(device.latitude) : null,
+      longitude: device.longitude != null ? Number(device.longitude) : null,
+      speed: device.speed != null ? Number(device.speed) : null,
+      course: device.course != null ? Number(device.course) : null,
+      status: device.status || null,
+      address,
+      lastUpdate: device.lastUpdate || null,
+      expiresAt: link.expires_at,
+    });
   } catch (err) {
     next(err);
   }
@@ -942,4 +1019,5 @@ module.exports = {
   getTravelSummary, getTravelSummaryDays, getStoppageSummary, getStoppageForDevice, getDistanceReport,
   getPortReport, getPortEventsForDevice, getExpiry, setDeviceExpiry,
   requestImmobilize, getImmobilizeHistory, setDeviceOdometer, setDeviceOverride,
+  createDeviceShareLink, getPublicDeviceTracking,
 };
