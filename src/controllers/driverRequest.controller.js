@@ -317,7 +317,7 @@ const notifyWhatsappDriverAssigned = async (bookingId, trip) => {
   if (!booking?.client_phone) return;
 
   const token = await BookingModel.getOrCreateTrackingShareToken(bookingId);
-  const trackingUrl = `${(process.env.CLIENT_WEB_BASE_URL || 'https://gadidostclient.asynk.in').replace(/\/+$/, '')}/t/${token}`;
+  const trackingUrl = `${(process.env.CLIENT_WEB_BASE_URL || 'https://client.gadidost.com').replace(/\/+$/, '')}/t/${token}`;
 
   await getWhatsappProvider().sendTemplate({
     to: booking.client_phone,

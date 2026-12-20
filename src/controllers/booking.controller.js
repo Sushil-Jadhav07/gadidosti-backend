@@ -376,7 +376,7 @@ const createTrackingShareLink = async (req, res, next) => {
     if (!assertCanView(booking, req.user)) return errorResponse(res, 403, 'You do not have access to this booking');
 
     const token = await BookingModel.getOrCreateTrackingShareToken(booking.id);
-    const baseUrl = (process.env.CLIENT_WEB_BASE_URL || 'https://gadidostclient.asynk.in').replace(/\/+$/, '');
+    const baseUrl = (process.env.CLIENT_WEB_BASE_URL || 'https://client.gadidost.com').replace(/\/+$/, '');
     return successResponse(res, 200, 'Tracking link created', { token, shareUrl: `${baseUrl}/t/${token}` });
   } catch (err) {
     next(err);

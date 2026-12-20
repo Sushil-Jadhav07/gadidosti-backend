@@ -280,7 +280,8 @@ router.patch('/admin/tracking/devices/:imei/expiry', authenticate, authorize('ad
 
 // ─── Odometer correction — admin/staff only, an offset applied on top of the vendor's own
 // reading (see setDeviceOdometer's own comment), for when that reading is wrong ────────────────
-router.patch('/tracking/devices/:imei/odometer', authenticate, authorize('admin', 'staff'), requireAdminPage('tracking'), setDeviceOdometer);
+// Admin only — staff and gps_owner must get 403, not just have the option hidden client-side.
+router.patch('/tracking/devices/:imei/odometer', authenticate, authorize('admin'), requireAdminPage('tracking'), setDeviceOdometer);
 
 // ─── Device name/phone correction — admin/staff only, a plain text replacement for the
 // vendor's own name/phone (see setDeviceOverride's own comment). Callable from either the

@@ -300,7 +300,7 @@ const createDeviceShareLink = async (req, res, next) => {
 
     const expiresAt = new Date(Date.now() + validMinutes * 60 * 1000);
     const link = await GpsShareLinkModel.create({ deviceImei: imei, createdBy: req.user.id, expiresAt });
-    const baseUrl = (process.env.CLIENT_WEB_BASE_URL || 'https://gadidostclient.asynk.in').replace(/\/+$/, '');
+    const baseUrl = (process.env.CLIENT_WEB_BASE_URL || 'https://client.gadidost.com').replace(/\/+$/, '');
 
     return successResponse(res, 200, 'Tracking link created', {
       token: link.token, shareUrl: `${baseUrl}/v/${link.token}`, expiresAt: link.expires_at,
@@ -866,10 +866,11 @@ const setDeviceExpiry = async (req, res, next) => {
 };
 
 // ─── PATCH /api/tracking/devices/:imei/odometer ───────────────────────────────
-// Admin/staff only — a correction for when the vendor's own odometer reading is wrong (e.g.
-// after a device swap/reset), stored as an offset (not an absolute value) so it keeps being
-// correct as the vendor's raw reading keeps climbing — see GpsOdometerOverrideModel and
-// withLinkedTruck's own comment for how the offset gets applied on every read.
+// Admin only (not staff, not gps_owner — see tracking.routes.js) — a correction for when the
+// vendor's own odometer reading is wrong (e.g. after a device swap/reset), stored as an offset
+// (not an absolute value) so it keeps being correct as the vendor's raw reading keeps climbing —
+// see GpsOdometerOverrideModel and withLinkedTruck's own comment for how the offset gets applied
+// on every read.
 const setDeviceOdometer = async (req, res, next) => {
   try {
     const { imei } = req.params;
